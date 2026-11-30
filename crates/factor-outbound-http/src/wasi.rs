@@ -22,7 +22,7 @@ use hyper_util::{
         Client,
         connect::{Connected, Connection},
     },
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use opentelemetry_semantic_conventions::attribute as otel_attribute;
 use spin_factor_outbound_networking::{
@@ -558,7 +558,9 @@ impl HttpClients {
     pub(super) fn new(enable_pooling: bool) -> Self {
         let builder = move || {
             let mut builder = Client::builder(TokioExecutor::new());
-            if !enable_pooling {
+            if enable_pooling {
+                builder.pool_timer(TokioTimer::new());
+            } else {
                 builder.pool_max_idle_per_host(0);
             }
             builder
