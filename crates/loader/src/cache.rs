@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use spin_common::fs::write_file_atomically_stream;
+use spin_common::sha256::Digest;
 
 use std::{
     path::PathBuf,
@@ -60,39 +61,31 @@ impl Cache {
     }
 
     /// Return the path to a wasm file given its digest.
-    pub fn wasm_file(&self, digest: impl AsRef<str>) -> Result<PathBuf> {
+    pub fn wasm_file(&self, digest: &Digest) -> Result<PathBuf> {
         // Check the expected wasm directory first; else check the data directory as a fallback.
         // (Layers with unknown media types are currently saved to the data directory in client.pull())
         // This adds a bit of futureproofing for fetching wasm layers with different/updated media types
         // (see WASM_LAYER_MEDIA_TYPE, which is subject to change in future versions).
-        let mut path = self.wasm_path(&digest);
+        let mut path = self.wasm_path(digest);
         if !path.exists() {
-            path = self.data_path(&digest);
+            path = self.data_path(digest);
             if !is_wasm(&path)? {
-                anyhow::bail!("cached data for digest {} is not Wasm", digest.as_ref());
+                anyhow::bail!("cached data for digest {digest} is not Wasm");
             }
         }
-        ensure!(
-            path.exists(),
-            "cannot find wasm file for digest {}",
-            digest.as_ref()
-        );
+        ensure!(path.exists(), "cannot find wasm file for digest {digest}");
         Ok(path)
     }
 
     /// Return the path to a data file given its digest.
-    pub fn data_file(&self, digest: impl AsRef<str>) -> Result<PathBuf> {
-        let path = self.data_path(&digest);
-        ensure!(
-            path.exists(),
-            "cannot find data file for digest {}",
-            digest.as_ref()
-        );
+    pub fn data_file(&self, digest: &Digest) -> Result<PathBuf> {
+        let path = self.data_path(digest);
+        ensure!(path.exists(), "cannot find data file for digest {digest}");
         Ok(path)
     }
 
     /// Write the contents in the cache's wasm directory.
-    pub async fn write_wasm(&self, bytes: impl AsRef<[u8]>, digest: impl AsRef<str>) -> Result<()> {
+    pub async fn write_wasm(&self, bytes: impl AsRef<[u8]>, digest: &Digest) -> Result<()> {
         self.ensure_dirs().await?;
         write_file_atomically(&self.wasm_path(digest), bytes.as_ref()).await?;
         Ok(())
@@ -102,7 +95,7 @@ impl Cache {
     pub async fn write_wasm_stream(
         &self,
         bytes: impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Unpin,
-        digest: impl AsRef<str>,
+        digest: &Digest,
     ) -> Result<()> {
         self.ensure_dirs().await?;
         write_file_atomically_stream(&self.wasm_path(digest), bytes).await?;
@@ -110,7 +103,7 @@ impl Cache {
     }
 
     /// Write the contents in the cache's data directory.
-    pub async fn write_data(&self, bytes: impl AsRef<[u8]>, digest: impl AsRef<str>) -> Result<()> {
+    pub async fn write_data(&self, bytes: impl AsRef<[u8]>, digest: &Digest) -> Result<()> {
         self.ensure_dirs().await?;
         write_file_atomically(&self.data_path(digest), bytes.as_ref()).await?;
         Ok(())
@@ -120,7 +113,7 @@ impl Cache {
     pub async fn write_data_stream(
         &self,
         bytes: impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Unpin,
-        digest: impl AsRef<str>,
+        digest: &Digest,
     ) -> Result<()> {
         self.ensure_dirs().await?;
         write_file_atomically_stream(&self.data_path(digest), bytes).await?;
@@ -128,13 +121,13 @@ impl Cache {
     }
 
     /// The path of contents in the cache's wasm directory, which may or may not exist.
-    pub fn wasm_path(&self, digest: impl AsRef<str>) -> PathBuf {
-        self.wasm_dir().join(safe_name(digest).as_ref())
+    pub fn wasm_path(&self, digest: &Digest) -> PathBuf {
+        self.wasm_dir().join(digest.safe_name().as_ref())
     }
 
     /// The path of contents in the cache's wasm directory, which may or may not exist.
-    pub fn data_path(&self, digest: impl AsRef<str>) -> PathBuf {
-        self.data_dir().join(safe_name(digest).as_ref())
+    pub fn data_path(&self, digest: &Digest) -> PathBuf {
+        self.data_dir().join(digest.safe_name().as_ref())
     }
 
     /// Ensure the expected configuration directories are found in the root.
@@ -196,19 +189,9 @@ fn is_wasm(path: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
-#[cfg(windows)]
-fn safe_name(digest: impl AsRef<str>) -> impl AsRef<std::path::Path> {
-    digest.as_ref().replace(':', "_")
-}
-
-#[cfg(not(windows))]
-fn safe_name(digest: impl AsRef<str>) -> impl AsRef<str> {
-    digest
-}
-
 #[cfg(test)]
 mod test {
-    use spin_common::sha256::hex_digest_from_bytes;
+    use spin_common::sha256::digest_from_bytes;
 
     use super::*;
 
@@ -218,12 +201,12 @@ mod test {
         let cache = Cache::new(Some(temp_dir.path().to_owned())).await?;
 
         let wasm = "Wasm".as_bytes();
-        let digest = format!("sha256:{}", hex_digest_from_bytes(wasm));
+        let digest = digest_from_bytes(wasm);
         cache.write_wasm(wasm, &digest).await?;
         assert_eq!(wasm, std::fs::read(cache.wasm_path(&digest))?);
 
         let data = "hello".as_bytes();
-        let digest = format!("sha256:{}", hex_digest_from_bytes(data));
+        let digest = digest_from_bytes(data);
         cache.write_data(data, &digest).await?;
         assert_eq!(data, std::fs::read(cache.data_path(&digest))?);
 
@@ -236,7 +219,7 @@ mod test {
         let cache = Cache::new(Some(temp_dir.path().to_owned())).await?;
 
         let wasm = "Wasm".as_bytes();
-        let digest = format!("sha256:{}", hex_digest_from_bytes(wasm));
+        let digest = digest_from_bytes(wasm);
         // Writing the same content again replaces it in place.
         cache.write_wasm(wasm, &digest).await?;
         cache.write_wasm(wasm, &digest).await?;
