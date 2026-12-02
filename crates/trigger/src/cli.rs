@@ -10,8 +10,6 @@ use std::path::PathBuf;
 use std::{future::Future, sync::Arc};
 
 use anyhow::{Context, Result};
-#[cfg(feature = "experimental-wasm-features")]
-use clap::ValueEnum;
 use clap::{Args, CommandFactory, Parser};
 use spin_app::App;
 use spin_common::sloth;
@@ -119,10 +117,6 @@ pub struct FactorsTriggerCommand<T: Trigger<B::Factors>, B: RuntimeFactorsBuilde
     )]
     pub runtime_config_file: Option<PathBuf>,
 
-    #[cfg(feature = "experimental-wasm-features")]
-    #[clap(long, value_enum)]
-    pub experimental_wasm_feature: Vec<ExperimentalWasmFeature>,
-
     /// Set the application state directory path. This is used in the default
     /// locations for logs, key value stores, etc.
     ///
@@ -148,13 +142,6 @@ pub struct FactorsTriggerCommand<T: Trigger<B::Factors>, B: RuntimeFactorsBuilde
     pub precompose_only: bool,
     #[clap(long = "precompose-component-id", hide = true)]
     pub precompose_component_id: Option<String>,
-}
-
-#[cfg(feature = "experimental-wasm-features")]
-#[derive(Clone, Debug, ValueEnum)]
-pub enum ExperimentalWasmFeature {
-    ReferenceTypes,
-    FunctionReferences,
 }
 
 /// Configuration options that are common to all triggers.
@@ -268,21 +255,6 @@ impl<T: Trigger<B::Factors>, B: RuntimeFactorsBuilder> FactorsTriggerCommand<T, 
 
         if self.debug_info {
             config.enable_debug_info();
-        }
-
-        #[cfg(feature = "experimental-wasm-features")]
-        {
-            let wasmtime_config = config.wasmtime_config();
-            for wasm_feature in self.experimental_wasm_feature {
-                match wasm_feature {
-                    ExperimentalWasmFeature::ReferenceTypes => {
-                        wasmtime_config.wasm_reference_types(true)
-                    }
-                    ExperimentalWasmFeature::FunctionReferences => {
-                        wasmtime_config.wasm_function_references(true)
-                    }
-                };
-            }
         }
 
         let state_dir = match &self.state_dir {

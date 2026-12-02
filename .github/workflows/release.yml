@@ -123,7 +123,7 @@ jobs:
       - name: build release (canary)
         if: github.ref == 'refs/heads/main'
         shell: bash
-        run: cargo build --features experimental-wasm-features --release ${{ matrix.config.extraArgs }}
+        run: cargo build --release ${{ matrix.config.extraArgs }}
 
       - name: build release
         if: github.ref != 'refs/heads/main'
