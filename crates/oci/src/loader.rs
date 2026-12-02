@@ -276,7 +276,9 @@ pub(crate) async fn write_component_files(
     Ok(mount_dir)
 }
 
-pub(crate) fn content_digest(content_ref: &ContentRef) -> Result<spin_common::sha256::Digest> {
+pub(crate) fn content_digest(
+    content_ref: &ContentRef,
+) -> Result<spin_common::sha256::ContentDigest> {
     content_ref
         .digest
         .as_deref()
@@ -303,6 +305,8 @@ pub(crate) fn is_safe_to_join(path: impl AsRef<Path>) -> bool {
 
 #[cfg(test)]
 mod test {
+    use spin_common::sha256::ContentDigest;
+
     use super::*;
 
     fn locked_app_json(component: &str) -> Vec<u8> {
@@ -316,7 +320,7 @@ mod test {
     }
 
     fn manifest_with_locked_app(locked_app: &[u8]) -> oci_client::manifest::OciImageManifest {
-        let digest = spin_common::sha256::digest_from_bytes(locked_app);
+        let digest = ContentDigest::from_content(locked_app);
         oci_client::manifest::OciImageManifest {
             layers: vec![oci_client::manifest::OciDescriptor {
                 media_type: crate::client::SPIN_APPLICATION_MEDIA_TYPE.to_owned(),
@@ -336,11 +340,11 @@ mod test {
         let cache = Cache::new(Some(cache_dir.into())).await?;
 
         let fake_wasm = vec![1, 2, 3, 4];
-        let fake_wasm_digest = spin_common::sha256::digest_from_bytes_unprefixed(&fake_wasm);
+        let fake_wasm_digest = ContentDigest::from_content(&fake_wasm);
         cache.write_wasm(&fake_wasm, &fake_wasm_digest).await?;
 
         let fake_file = "some content".into();
-        let fake_file_digest = spin_common::sha256::digest_from_bytes_unprefixed(&fake_file);
+        let fake_file_digest = ContentDigest::from_content(&fake_file);
         cache.write_data(&fake_file, &fake_file_digest).await?;
 
         let mut component = LockedComponent {
@@ -374,12 +378,12 @@ mod test {
             .await
     }
 
-    fn wasm_source(digest: &spin_common::sha256::Digest) -> serde_json::Value {
+    fn wasm_source(digest: &spin_common::sha256::ContentDigest) -> serde_json::Value {
         serde_json::json!({ "content_type": "application/wasm", "digest": digest.as_ref() })
     }
 
-    fn sha256_digest(bytes: &[u8]) -> spin_common::sha256::Digest {
-        spin_common::sha256::digest_from_bytes(bytes)
+    fn sha256_digest(bytes: &[u8]) -> spin_common::sha256::ContentDigest {
+        ContentDigest::from_content(bytes)
     }
 
     #[tokio::test]

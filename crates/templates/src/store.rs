@@ -1,5 +1,6 @@
 use anyhow::Context;
 use spin_common::data_dir::data_dir;
+use spin_common::sha256::ContentDigest;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -72,8 +73,12 @@ impl TemplateStore {
         // if the template filenames are also long. Longer term, consider an alternative approach where
         // we use an index or something for disambiguation, and/or disambiguating only if a clash is
         // detected, etc.
-        let id_sha256 = spin_common::sha256::hex_digest_from_bytes(id);
-        format!("{}_{}", UNSAFE_CHARACTERS.replace_all(id, "_"), id_sha256)
+        let id_sha256 = ContentDigest::from_content(id);
+        format!(
+            "{}_{}",
+            UNSAFE_CHARACTERS.replace_all(id, "_"),
+            id_sha256.unprefixed()
+        )
     }
 
     fn is_known_non_template_dir(path: impl AsRef<Path>) -> bool {
@@ -125,5 +130,21 @@ impl TemplateLayout {
 
     pub fn installation_record_file(&self) -> PathBuf {
         self.template_dir.join(INSTALLATION_RECORD_FILE_NAME)
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn relative_dir_is_contractual() {
+        assert_eq!(
+            "http-rust_0e3cdf0278c98f7b80e4615a3c7918514619850f1f557ea8d7de7f9f26080c0e",
+            TemplateStore::relative_dir("http-rust")
+                .as_ref()
+                .display()
+                .to_string()
+        );
     }
 }

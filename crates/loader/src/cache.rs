@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use spin_common::fs::write_file_atomically_stream;
-use spin_common::sha256::Digest;
+use spin_common::sha256::ContentDigest;
 
 use std::{
     path::PathBuf,
@@ -61,7 +61,7 @@ impl Cache {
     }
 
     /// Return the path to a wasm file given its digest.
-    pub fn wasm_file(&self, digest: &Digest) -> Result<PathBuf> {
+    pub fn wasm_file(&self, digest: &ContentDigest) -> Result<PathBuf> {
         // Check the expected wasm directory first; else check the data directory as a fallback.
         // (Layers with unknown media types are currently saved to the data directory in client.pull())
         // This adds a bit of futureproofing for fetching wasm layers with different/updated media types
@@ -78,14 +78,14 @@ impl Cache {
     }
 
     /// Return the path to a data file given its digest.
-    pub fn data_file(&self, digest: &Digest) -> Result<PathBuf> {
+    pub fn data_file(&self, digest: &ContentDigest) -> Result<PathBuf> {
         let path = self.data_path(digest);
         ensure!(path.exists(), "cannot find data file for digest {digest}");
         Ok(path)
     }
 
     /// Write the contents in the cache's wasm directory.
-    pub async fn write_wasm(&self, bytes: impl AsRef<[u8]>, digest: &Digest) -> Result<()> {
+    pub async fn write_wasm(&self, bytes: impl AsRef<[u8]>, digest: &ContentDigest) -> Result<()> {
         self.ensure_dirs().await?;
         write_file_atomically(&self.wasm_path(digest), bytes.as_ref()).await?;
         Ok(())
@@ -95,7 +95,7 @@ impl Cache {
     pub async fn write_wasm_stream(
         &self,
         bytes: impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Unpin,
-        digest: &Digest,
+        digest: &ContentDigest,
     ) -> Result<()> {
         self.ensure_dirs().await?;
         write_file_atomically_stream(&self.wasm_path(digest), bytes).await?;
@@ -103,7 +103,7 @@ impl Cache {
     }
 
     /// Write the contents in the cache's data directory.
-    pub async fn write_data(&self, bytes: impl AsRef<[u8]>, digest: &Digest) -> Result<()> {
+    pub async fn write_data(&self, bytes: impl AsRef<[u8]>, digest: &ContentDigest) -> Result<()> {
         self.ensure_dirs().await?;
         write_file_atomically(&self.data_path(digest), bytes.as_ref()).await?;
         Ok(())
@@ -113,7 +113,7 @@ impl Cache {
     pub async fn write_data_stream(
         &self,
         bytes: impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Unpin,
-        digest: &Digest,
+        digest: &ContentDigest,
     ) -> Result<()> {
         self.ensure_dirs().await?;
         write_file_atomically_stream(&self.data_path(digest), bytes).await?;
@@ -121,12 +121,12 @@ impl Cache {
     }
 
     /// The path of contents in the cache's wasm directory, which may or may not exist.
-    pub fn wasm_path(&self, digest: &Digest) -> PathBuf {
+    pub fn wasm_path(&self, digest: &ContentDigest) -> PathBuf {
         self.wasm_dir().join(digest.safe_name().as_ref())
     }
 
     /// The path of contents in the cache's wasm directory, which may or may not exist.
-    pub fn data_path(&self, digest: &Digest) -> PathBuf {
+    pub fn data_path(&self, digest: &ContentDigest) -> PathBuf {
         self.data_dir().join(digest.safe_name().as_ref())
     }
 
@@ -191,8 +191,6 @@ fn is_wasm(path: &std::path::Path) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod test {
-    use spin_common::sha256::digest_from_bytes;
-
     use super::*;
 
     #[tokio::test]
@@ -201,12 +199,12 @@ mod test {
         let cache = Cache::new(Some(temp_dir.path().to_owned())).await?;
 
         let wasm = "Wasm".as_bytes();
-        let digest = digest_from_bytes(wasm);
+        let digest = ContentDigest::from_content(wasm);
         cache.write_wasm(wasm, &digest).await?;
         assert_eq!(wasm, std::fs::read(cache.wasm_path(&digest))?);
 
         let data = "hello".as_bytes();
-        let digest = digest_from_bytes(data);
+        let digest = ContentDigest::from_content(data);
         cache.write_data(data, &digest).await?;
         assert_eq!(data, std::fs::read(cache.data_path(&digest))?);
 
@@ -219,7 +217,7 @@ mod test {
         let cache = Cache::new(Some(temp_dir.path().to_owned())).await?;
 
         let wasm = "Wasm".as_bytes();
-        let digest = digest_from_bytes(wasm);
+        let digest = ContentDigest::from_content(wasm);
         // Writing the same content again replaces it in place.
         cache.write_wasm(wasm, &digest).await?;
         cache.write_wasm(wasm, &digest).await?;

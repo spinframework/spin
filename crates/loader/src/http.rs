@@ -29,7 +29,7 @@ pub enum DestinationConvention {
 /// then moved to `dest`.
 pub async fn verified_download(
     url: &str,
-    digest: &spin_common::sha256::Digest,
+    digest: &spin_common::sha256::ContentDigest,
     dest: &Path,
     convention: DestinationConvention,
 ) -> Result<()> {
@@ -44,7 +44,7 @@ pub async fn verified_download(
 pub(crate) async fn verified_download_stream<E: Into<anyhow::Error>>(
     mut stm: std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, E>> + Send>>,
     source: &str,
-    digest: &spin_common::sha256::Digest,
+    digest: &spin_common::sha256::ContentDigest,
     dest: &Path,
     convention: DestinationConvention,
 ) -> anyhow::Result<()> {

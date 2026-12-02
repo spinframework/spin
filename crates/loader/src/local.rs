@@ -661,7 +661,7 @@ fn explain_file_mount_source_error(e: anyhow::Error, src: &Path) -> anyhow::Erro
 #[cfg(feature = "async-io")]
 async fn verified_download(
     url: &str,
-    digest: &spin_common::sha256::Digest,
+    digest: &spin_common::sha256::ContentDigest,
     dest: &Path,
     convention: crate::http::DestinationConvention,
 ) -> Result<()> {

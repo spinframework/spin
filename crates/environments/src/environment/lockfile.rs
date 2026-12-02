@@ -25,7 +25,7 @@ impl TargetEnvironmentLockfile {
         &mut self,
         registry: &str,
         package: &wit_parser::PackageName,
-        digest: &spin_common::sha256::Digest,
+        digest: &spin_common::sha256::ContentDigest,
     ) {
         match self.0.get_mut(registry) {
             Some(ds) => {

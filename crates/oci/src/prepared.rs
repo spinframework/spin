@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use oci_client::Reference;
 use oci_client::manifest::OciImageManifest;
+use spin_common::sha256::ContentDigest;
 use spin_common::ui::quoted_path;
 use spin_loader::cache::Cache;
 use spin_locked_app::locked::{ContentPath, ContentRef, LockedApp, LockedComponent};
@@ -222,7 +223,7 @@ async fn copy_files(component: &mut LockedComponent, cache: &Cache, dir: &Path) 
                 );
                 digest
             }
-            None => spin_common::sha256::digest_from_file(&written)?,
+            None => ContentDigest::from_file(&written)?,
         };
         file.content = prepared_content(source, digest);
     }
@@ -230,7 +231,7 @@ async fn copy_files(component: &mut LockedComponent, cache: &Cache, dir: &Path) 
 }
 
 /// The content reference to a file of the prepared directory.
-fn prepared_content(source: String, digest: spin_common::sha256::Digest) -> ContentRef {
+fn prepared_content(source: String, digest: spin_common::sha256::ContentDigest) -> ContentRef {
     ContentRef {
         source: Some(source),
         inline: None,
@@ -338,7 +339,7 @@ fn check_file_path(path: &Path) -> Result<()> {
 
 /// The source a prepared lock records for a Wasm file: `wasm/<hex>.wasm`,
 /// named after its SHA-256 digest.
-fn wasm_source(digest: &spin_common::sha256::Digest) -> Result<String> {
+fn wasm_source(digest: &spin_common::sha256::ContentDigest) -> Result<String> {
     let hex = digest
         .as_ref()
         .strip_prefix("sha256:")
@@ -361,8 +362,8 @@ fn asset_source(component_id: &str, path: &Path) -> String {
 }
 
 /// Whether the file matches its `sha256:<hex>` digest.
-fn matches_digest(path: &Path, expected: &spin_common::sha256::Digest) -> Result<bool> {
-    let actual = spin_common::sha256::digest_from_file(path)
+fn matches_digest(path: &Path, expected: &spin_common::sha256::ContentDigest) -> Result<bool> {
+    let actual = ContentDigest::from_file(path)
         .with_context(|| format!("failed to read {}", quoted_path(path)))?;
     Ok(&actual == expected)
 }
@@ -597,7 +598,7 @@ fn check_source(content: &ContentRef, expected: &str) -> Result<()> {
 }
 
 /// Checks that the file matches its digest.
-fn check_digest(path: &Path, digest: &spin_common::sha256::Digest) -> Result<()> {
+fn check_digest(path: &Path, digest: &spin_common::sha256::ContentDigest) -> Result<()> {
     ensure!(
         matches_digest(path, digest)?,
         "{} does not match its digest {digest}",
@@ -616,12 +617,12 @@ fn file_url(path: &Path) -> Result<String> {
 mod test {
     use std::path::PathBuf;
 
-    use spin_common::sha256::{digest_from_bytes, digest_from_bytes_unprefixed};
+    use spin_common::sha256::ContentDigest;
 
     use super::*;
 
-    fn sha256_digest(bytes: &[u8]) -> spin_common::sha256::Digest {
-        digest_from_bytes(bytes)
+    fn sha256_digest(bytes: &[u8]) -> spin_common::sha256::ContentDigest {
+        ContentDigest::from_content(bytes)
     }
 
     struct Fixture {
@@ -749,8 +750,14 @@ mod test {
         }
 
         // Wasm: one file per digest, shared by the components that use it.
-        let main_rel = format!("wasm/{}.wasm", digest_from_bytes_unprefixed(&f.main_wasm));
-        let dep_rel = format!("wasm/{}.wasm", digest_from_bytes_unprefixed(&f.dep_wasm));
+        let main_rel = format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.main_wasm).unprefixed()
+        );
+        let dep_rel = format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.dep_wasm).unprefixed()
+        );
         let first = &app.components[0];
         assert_eq!(first.source.content_type, "application/wasm");
         let sources = [
@@ -1007,11 +1014,11 @@ mod test {
         let app = load(&moved, true)?;
         let main = moved.join(format!(
             "wasm/{}.wasm",
-            digest_from_bytes_unprefixed(&f.main_wasm)
+            ContentDigest::from_content(&f.main_wasm).unprefixed()
         ));
         let dep = moved.join(format!(
             "wasm/{}.wasm",
-            digest_from_bytes_unprefixed(&f.dep_wasm)
+            ContentDigest::from_content(&f.dep_wasm).unprefixed()
         ));
         let first = &app.components[0];
         assert_eq!(first.source.content_type, "application/wasm");
@@ -1094,7 +1101,10 @@ mod test {
         let f = Fixture::new().await?;
         write_prepared(f.app()?, &f.cache, &f.dir()).await?;
         for rel in [
-            format!("wasm/{}.wasm", digest_from_bytes_unprefixed(&f.dep_wasm)),
+            format!(
+                "wasm/{}.wasm",
+                ContentDigest::from_content(&f.dep_wasm).unprefixed()
+            ),
             "assets/first/static/file.txt".to_owned(),
         ] {
             let path = f.dir().join(&rel);
@@ -1118,7 +1128,10 @@ mod test {
     /// Checks that each breakage of a fresh prepared directory makes `load`
     /// fail with the expected message.
     async fn assert_refused(f: &Fixture, cases: Vec<(&str, DirBreakage)>) -> Result<()> {
-        let main = format!("wasm/{}.wasm", digest_from_bytes_unprefixed(&f.main_wasm));
+        let main = format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.main_wasm).unprefixed()
+        );
         let file = "assets/first/static/file.txt";
         for (i, (expected, break_dir)) in cases.into_iter().enumerate() {
             let dir = f.base.path().join(format!("case-{i}"));
@@ -1136,7 +1149,10 @@ mod test {
     #[tokio::test]
     async fn directories_that_do_not_match_their_lock_are_refused() -> Result<()> {
         let f = Fixture::new().await?;
-        let dep = format!("wasm/{}.wasm", digest_from_bytes_unprefixed(&f.dep_wasm));
+        let dep = format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.dep_wasm).unprefixed()
+        );
         let cases: Vec<(&str, DirBreakage)> = vec![
             ("is not a prepared application", |dir, _, _| {
                 std::fs::remove_file(dir.join(PREPARED_LOCK_FILE)).unwrap();
