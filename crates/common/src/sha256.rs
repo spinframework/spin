@@ -1,11 +1,11 @@
 //! SHA-256 digest
 
-use std::path::Path;
+use std::{path::Path, sync::LazyLock};
 
 use sha2::{Digest as _, Sha256};
 
-/// A digest value in text form. The text may be a hex string
-/// or may be prefixed with a scheme (e.g. `sha256:...`).
+/// A digest value in text form. The digest is in <scheme>:<value>
+/// format as specified by https://specs.opencontainers.org/image-spec/descriptor/#digests.
 ///
 /// The type does not validate that the value conforms to any
 /// specific digest format, but it does guarantee that the value
@@ -15,22 +15,19 @@ pub struct ContentDigest {
     repr: String,
 }
 
+static SCHEME: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new("^[a-z0-9]+([+._-][a-z0-9]+)*$").expect("Invalid scheme regex")
+});
+
+static DIGEST_VALUE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new("^[a-z0-9=_-]+$").expect("Invalid digest value regex"));
+
 impl TryFrom<String> for ContentDigest {
     type Error = anyhow::Error;
 
     fn try_from(value: String) -> anyhow::Result<Self> {
-        fn is_alpha(candidate: &str) -> bool {
-            candidate.chars().all(|c| c.is_alphanumeric())
-        }
-
-        fn is_hex(candidate: &str) -> bool {
-            candidate
-                .chars()
-                .all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-        }
-
         let is_digest = match value.split_once(':') {
-            Some((scheme, rest)) => is_alpha(scheme) && is_hex(rest),
+            Some((scheme, rest)) => SCHEME.is_match(scheme) && DIGEST_VALUE.is_match(rest),
             None => false,
         };
         if is_digest {
@@ -164,15 +161,43 @@ mod tests {
 
     #[test]
     fn test_digest_cannot_contain_eeeevil_characters() {
-        ContentDigest::try_from("12345abcd")
-            .expect_err("missing scheme should be invalid for digest");
-        ContentDigest::try_from("sha123:12345abcd")
-            .expect("schemed alphanumeric should be valid for digest");
-        ContentDigest::try_from("/crimes").expect_err("/ should be invalid for digest");
-        ContentDigest::try_from("sha/123:123456abcd").expect_err("/ should be invalid in scheme");
-        ContentDigest::try_from("sha123:123456/abcd").expect_err("/ should be invalid in value");
+        ContentDigest::try_from(
+            "sha123:1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd",
+        )
+        .expect("schemed alphanumeric should be valid for digest");
+        ContentDigest::try_from("sha123:1234abcd").expect("should be flexible on length");
+
+        ContentDigest::try_from("sha123-45:1234abcd")
+            .expect("scheme should admit valid separators");
+        ContentDigest::try_from("sha123.45:1234abcd")
+            .expect("scheme should admit valid separators");
+        ContentDigest::try_from("sha123+45:1234abcd")
+            .expect("scheme should admit valid separators");
+        ContentDigest::try_from("sha123_45:1234abcd")
+            .expect("scheme should admit valid separators");
+
+        ContentDigest::try_from("sha123..45:1234abcd")
+            .expect_err("scheme should NOT admit repeated separators");
+        ContentDigest::try_from("%!&*sha123:1234abcd")
+            .expect_err("scheme should not admit bad string containing good substring");
+        ContentDigest::try_from("sha123#$%^:1234abcd")
+            .expect_err("scheme should not admit bad string containing good substring");
+        ContentDigest::try_from("sha/123:1234abcd")
+            .expect_err("scheme should NOT admit forbidden separators");
+        ContentDigest::try_from(".:1234abcd").expect_err("scheme should NOT admit separator alone");
+        ContentDigest::try_from(":1234abcd").expect_err("empty scheme should be invalid");
+        ContentDigest::try_from("1234abcd").expect_err("missing scheme should be invalid");
+
+        ContentDigest::try_from("sha123:1234=-_abcd").expect("value should admit specific chars");
+
+        ContentDigest::try_from("sha123:^&%$1234abcd")
+            .expect_err("digest should not admit bad string containing good substring");
+        ContentDigest::try_from("sha123:1234.abcd").expect_err("digest value should NOT admit .");
+        ContentDigest::try_from("sha123:1234..abcd").expect_err("digest value should NOT admit ..");
+        ContentDigest::try_from("sha123:/1234abcd").expect_err("digest value should NOT admit /");
+        ContentDigest::try_from("sha123:1234/abcd").expect_err("digest value should NOT admit /");
         ContentDigest::try_from(".").expect_err(". should be invalid for digest");
         ContentDigest::try_from("sha123:..").expect_err(".. should be invalid for digest");
-        ContentDigest::try_from("sha123:../crimes").expect_err(".. should be invalid for digest");
+        ContentDigest::try_from("sha123:../1234abcd").expect_err(".. should be invalid for digest");
     }
 }

@@ -1963,8 +1963,13 @@ mod test {
         verify_digest(content, &sha256).unwrap();
         verify_digest(b"other app", &sha256).expect_err("content differs");
         verify_digest(content, &DIGEST_A.try_into().unwrap()).expect_err("content differs");
-        verify_digest(content, &"md5:0123".try_into().unwrap()).expect_err("unsupported algorithm");
-        // verify_digest(content, &"0123".try_into().unwrap()).expect_err("missing algorithm");
+        verify_digest(
+            content,
+            &"md5:0123456701234567012345670123456701234567012345670123456701234567"
+                .try_into()
+                .unwrap(),
+        )
+        .expect_err("unsupported algorithm");
     }
 
     #[tokio::test]
