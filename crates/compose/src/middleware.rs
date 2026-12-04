@@ -60,7 +60,8 @@ pub fn compose_middleware_pipeline(
         let description = format!("middleware #{}", index + 1);
         let bytes = spin_componentize::componentize_if_necessary(&middleware.source)
             .with_context(|| format!("failed to componentize {description}"))?;
-        let bytes = spin_capabilities::apply_deny_adapter(&bytes, middleware.inherit)?;
+        let bytes = spin_capabilities::apply_deny_adapter(&bytes, middleware.inherit)
+            .with_context(|| format!("failed to isolate {description}"))?;
         let name = format!("middleware{index}");
         let package = Package::from_bytes(&name, None, bytes, graph.types_mut())
             .with_context(|| format!("parsing {description}"))?;

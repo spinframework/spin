@@ -425,7 +425,8 @@ impl<'a, L: ComponentSourceLoader> Composer<'a, L> {
         };
 
         dependency_source =
-            spin_capabilities::apply_deny_adapter(&dependency_source, dependency.inherit())?;
+            spin_capabilities::apply_deny_adapter(&dependency_source, dependency.inherit())
+                .with_context(|| format!("failed to isolate dependency `{package_name}`"))?;
 
         let (world_id, instantiation_id) =
             self.register_package(&package_name, None, dependency_source)?;
