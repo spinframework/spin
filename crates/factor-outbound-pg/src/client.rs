@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use futures::stream::TryStreamExt as _;
 use native_tls::TlsConnector;
 use postgres_native_tls::MakeTlsConnector;
+use spin_common::sha256::ContentDigest;
 use spin_world::async_trait;
 use spin_world::spin::postgres4_2_0::postgres::{
     self as v4, Column, DbValue, ParameterValue, RowSet,
@@ -44,7 +45,7 @@ pub struct HashableCertificate {
 impl HashableCertificate {
     pub fn from_pem(text: &str) -> anyhow::Result<Self> {
         let cert_bytes = text.as_bytes();
-        let hash = spin_common::sha256::hex_digest_from_bytes(cert_bytes);
+        let hash = ContentDigest::from_content(cert_bytes).unprefixed().into();
         let certificate =
             native_tls::Certificate::from_pem(cert_bytes).context("invalid root certificate")?;
         Ok(Self { certificate, hash })

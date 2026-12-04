@@ -77,7 +77,12 @@ impl OciLoader {
                     );
                 }
                 let layer = &manifest.layers[0]; // guaranteed safe by previous check
-                let wasm_path = cache.wasm_path(&layer.digest);
+                let digest = layer
+                    .digest
+                    .as_str()
+                    .try_into()
+                    .context("invalid locked app layer digest")?;
+                let wasm_path = cache.wasm_path(&digest);
                 Ok(ExecutableArtifact::Package(wasm_path))
             }
         }
@@ -106,7 +111,7 @@ impl OciLoader {
 
         // Update wasm content paths
         for content in wasm_content_refs_mut(component) {
-            let wasm_path = cache.wasm_file(content_digest(content)?)?;
+            let wasm_path = cache.wasm_file(&content_digest(content)?)?;
             *content = content_ref(wasm_path)?;
         }
 
@@ -162,12 +167,15 @@ pub(crate) async fn read_locked_app(
         .await
         .with_context(|| format!("failed to read from {}", quoted_path(lockfile_path)))?;
     let locked_app_descriptor = locked_app_descriptor(manifest)?;
-    verify_digest(&locked_content, &locked_app_descriptor.digest).with_context(|| {
+    let locked_app_digest = locked_app_descriptor.digest.as_str().try_into()?;
+
+    verify_digest(&locked_content, &locked_app_digest).with_context(|| {
         format!(
             "{} is not the locked app of {reference:?}",
             quoted_path(lockfile_path)
         )
     })?;
+
     let locked_json: serde_json::Value = serde_json::from_slice(&locked_content)
         .with_context(|| format!("OCI config {} is not JSON", quoted_path(lockfile_path)))?;
     if locked_json.get("spin_lock_version").is_none() {
@@ -253,7 +261,7 @@ pub(crate) async fn write_component_files(
         } else {
             // Copy content
             let digest = content_digest(&file.content)?;
-            let content_path = cache.data_file(digest)?;
+            let content_path = cache.data_file(&digest)?;
             // TODO: parallelize
             tokio::fs::copy(&content_path, &mount_path)
                 .await
@@ -268,11 +276,15 @@ pub(crate) async fn write_component_files(
     Ok(mount_dir)
 }
 
-pub(crate) fn content_digest(content_ref: &ContentRef) -> Result<&str> {
+pub(crate) fn content_digest(
+    content_ref: &ContentRef,
+) -> Result<spin_common::sha256::ContentDigest> {
     content_ref
         .digest
         .as_deref()
-        .with_context(|| format!("content missing expected digest: {content_ref:?}"))
+        .with_context(|| format!("content missing expected digest: {content_ref:?}"))?
+        .try_into()
+        .with_context(|| format!("content has invalid digest: {content_ref:?}"))
 }
 
 fn content_ref(path: impl AsRef<Path>) -> Result<ContentRef> {
@@ -293,6 +305,8 @@ pub(crate) fn is_safe_to_join(path: impl AsRef<Path>) -> bool {
 
 #[cfg(test)]
 mod test {
+    use spin_common::sha256::ContentDigest;
+
     use super::*;
 
     fn locked_app_json(component: &str) -> Vec<u8> {
@@ -306,14 +320,11 @@ mod test {
     }
 
     fn manifest_with_locked_app(locked_app: &[u8]) -> oci_client::manifest::OciImageManifest {
-        let digest = format!(
-            "sha256:{}",
-            spin_common::sha256::hex_digest_from_bytes(locked_app)
-        );
+        let digest = ContentDigest::from_content(locked_app);
         oci_client::manifest::OciImageManifest {
             layers: vec![oci_client::manifest::OciDescriptor {
                 media_type: crate::client::SPIN_APPLICATION_MEDIA_TYPE.to_owned(),
-                digest,
+                digest: digest.into(),
                 ..Default::default()
             }],
             ..Default::default()
@@ -329,11 +340,11 @@ mod test {
         let cache = Cache::new(Some(cache_dir.into())).await?;
 
         let fake_wasm = vec![1, 2, 3, 4];
-        let fake_wasm_digest = spin_common::sha256::hex_digest_from_bytes(&fake_wasm);
+        let fake_wasm_digest = ContentDigest::from_content(&fake_wasm);
         cache.write_wasm(&fake_wasm, &fake_wasm_digest).await?;
 
         let fake_file = "some content".into();
-        let fake_file_digest = spin_common::sha256::hex_digest_from_bytes(&fake_file);
+        let fake_file_digest = ContentDigest::from_content(&fake_file);
         cache.write_data(&fake_file, &fake_file_digest).await?;
 
         let mut component = LockedComponent {
@@ -344,7 +355,7 @@ mod test {
                 content: ContentRef {
                     source: None,
                     inline: Some(fake_wasm),
-                    digest: Some(fake_wasm_digest),
+                    digest: Some(fake_wasm_digest.to_string()),
                 },
             },
             env: Default::default(),
@@ -352,7 +363,7 @@ mod test {
                 content: ContentRef {
                     source: None,
                     inline: Some(fake_file),
-                    digest: Some(fake_file_digest),
+                    digest: Some(fake_file_digest.to_string()),
                 },
                 path: "file.txt".into(),
             }],
@@ -367,15 +378,12 @@ mod test {
             .await
     }
 
-    fn wasm_source(digest: &str) -> serde_json::Value {
-        serde_json::json!({ "content_type": "application/wasm", "digest": digest })
+    fn wasm_source(digest: &spin_common::sha256::ContentDigest) -> serde_json::Value {
+        serde_json::json!({ "content_type": "application/wasm", "digest": digest.as_ref() })
     }
 
-    fn sha256_digest(bytes: &[u8]) -> String {
-        format!(
-            "sha256:{}",
-            spin_common::sha256::hex_digest_from_bytes(bytes)
-        )
+    fn sha256_digest(bytes: &[u8]) -> spin_common::sha256::ContentDigest {
+        ContentDigest::from_content(bytes)
     }
 
     #[tokio::test]
@@ -403,7 +411,7 @@ mod test {
             "trigger_dependencies": {
                 "middleware": [{ "source": wasm_source(&wasm_digests[2]) }]
             },
-            "files": [{ "digest": file_digest, "path": "dir/file.txt" }],
+            "files": [{ "digest": file_digest.as_ref(), "path": "dir/file.txt" }],
         }))?;
         component.files.push(ContentPath {
             content: ContentRef {

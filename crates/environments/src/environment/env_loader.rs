@@ -298,7 +298,8 @@ async fn load_world_from_registry(
         .read()
         .await
         .package_digest(registry, world_name.package())
-        && let Ok(cache_file) = cache.wasm_file(digest)
+        && let Ok(digest) = digest.try_into()
+        && let Ok(cache_file) = cache.wasm_file(&digest)
         && let Ok(bytes) = tokio::fs::read(&cache_file).await
     {
         return CandidateWorld::from_package_bytes(world_name, bytes);
@@ -341,7 +342,7 @@ async fn load_world_from_registry(
         .with_context(|| format!("Failed to get {} from registry", world_name.package()))?
         .to_vec();
 
-    let digest = release.content_digest.to_string();
+    let digest = release.content_digest.to_string().try_into()?;
     _ = cache.write_wasm(&bytes, &digest).await; // Failure to cache is not fatal
     lockfile
         .write()
@@ -365,7 +366,8 @@ async fn load_world_from_oci_ref(
         .read()
         .await
         .package_digest(reference, world_name.package())
-        && let Ok(cache_file) = cache.wasm_file(digest)
+        && let Ok(digest) = digest.try_into()
+        && let Ok(cache_file) = cache.wasm_file(&digest)
         && let Ok(bytes) = tokio::fs::read(&cache_file).await
     {
         return CandidateWorld::from_package_bytes(world_name, bytes);
@@ -397,6 +399,7 @@ async fn load_world_from_oci_ref(
         .to_vec();
 
     if let Some(digest) = data.digest {
+        let digest = digest.try_into()?;
         _ = cache.write_wasm(&bytes, &digest).await; // Failure to cache is not fatal
         lockfile
             .write()

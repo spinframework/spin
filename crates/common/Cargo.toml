@@ -13,6 +13,6 @@ dirs = { workspace = true }
 futures = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["rt", "time", "process"] }
-tokio-util = { version = "0.7", features = ["compat"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "time", "process"] }
+tokio-util = { version = "0.7", features = ["compat", "io"] }
 url = { workspace = true }

@@ -14,7 +14,7 @@ use oci_client::{
 };
 use reqwest::Url;
 use spin_common::fs::{temp_file_beside, write_file_atomically_stream};
-use spin_common::sha256;
+use spin_common::sha256::ContentDigest;
 use spin_common::ui::quoted_path;
 use spin_common::url::parse_file_url;
 use spin_compose::ComponentSourceLoaderFs;
@@ -627,10 +627,13 @@ impl Client {
             .map(|layer| {
                 let this = &self;
                 let reference = reference.clone();
+                let digest = layer.digest.as_str().try_into();
                 async move {
+                    let digest = digest?; // inside the async because we need the map closure to be Future<Result> not Result<Future>
+
                     // Skip pulling if the digest already exists in the wasm or data directories.
-                    if this.cache.wasm_file(&layer.digest).is_ok()
-                        || this.cache.data_file(&layer.digest).is_ok()
+                    if this.cache.wasm_file(&digest).is_ok()
+                        || this.cache.data_file(&digest).is_ok()
                     {
                         tracing::debug!("Layer {} already exists in cache", &layer.digest);
                         return anyhow::Ok(());
@@ -640,13 +643,13 @@ impl Client {
                     let stm = this.oci.pull_blob_stream(&reference, layer).await?;
                     match layer.media_type.as_str() {
                         WASM_LAYER_MEDIA_TYPE | WASM_LAYER_MEDIA_TYPE_WKG => {
-                            this.cache.write_wasm_stream(stm, &layer.digest).await?;
+                            this.cache.write_wasm_stream(stm, &digest).await?;
                         }
                         ARCHIVE_MEDIATYPE => {
-                            unpack_archive_layer(&this.cache, stm, &layer.digest).await?;
+                            unpack_archive_layer(&this.cache, stm, &digest).await?;
                         }
                         _ => {
-                            this.cache.write_data_stream(stm, &layer.digest).await?;
+                            this.cache.write_data_stream(stm, &digest).await?;
                         }
                     }
                     Ok(())
@@ -886,14 +889,14 @@ impl Client {
 pub async fn unpack_archive_layer(
     cache: &Cache,
     bytes: impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Unpin,
-    digest: impl AsRef<str>,
+    digest: &spin_common::sha256::ContentDigest,
 ) -> Result<()> {
     // Write archive layer to cache as usual
-    cache.write_data_stream(bytes, &digest).await?;
+    cache.write_data_stream(bytes, digest).await?;
 
     // Unpack archive into a staging dir
     let path = cache
-        .data_file(&digest)
+        .data_file(digest)
         .context("unable to read archive layer from cache")?;
     let staging_dir = tempfile::tempdir()?;
     crate::utils::unarchive(path.as_ref(), staging_dir.path()).await?;
@@ -904,7 +907,7 @@ pub async fn unpack_archive_layer(
         let entry = entry?;
         if entry.file_type().is_file() && !entry.file_type().is_dir() {
             let bytes = tokio::fs::read(entry.path()).await?;
-            let digest = format!("sha256:{}", sha256::hex_digest_from_bytes(&bytes));
+            let digest = ContentDigest::from_content(&bytes);
             if cache.data_file(&digest).is_ok() {
                 tracing::debug!(
                     "Skipping unpacked asset {:?}; file already exists",
@@ -1113,10 +1116,13 @@ pub(crate) fn locked_app_descriptor(
 }
 
 /// Checks that `content` matches `digest` (`<algorithm>:<hex>`).
-pub(crate) fn verify_digest(content: &[u8], digest: &str) -> Result<()> {
+pub(crate) fn verify_digest(
+    content: &[u8],
+    digest: &spin_common::sha256::ContentDigest,
+) -> Result<()> {
     use sha2::Digest;
 
-    let Some((algorithm, expected)) = digest.split_once(':') else {
+    let Some((algorithm, expected)) = digest.as_ref().split_once(':') else {
         bail!("invalid digest {digest:?}");
     };
     let actual = match algorithm {
@@ -1953,12 +1959,18 @@ mod test {
     #[test]
     fn verify_digest_checks_content() {
         let content = b"locked app";
-        let sha256 = format!("sha256:{}", sha256::hex_digest_from_bytes(content));
+        let sha256 = ContentDigest::from_content(content);
         verify_digest(content, &sha256).unwrap();
         verify_digest(b"other app", &sha256).expect_err("content differs");
-        verify_digest(content, DIGEST_A).expect_err("content differs");
-        verify_digest(content, "md5:0123").expect_err("unsupported algorithm");
-        verify_digest(content, "0123").expect_err("missing algorithm");
+        verify_digest(content, &DIGEST_A.try_into().unwrap()).expect_err("content differs");
+        verify_digest(
+            content,
+            &"md5:0123456701234567012345670123456701234567012345670123456701234567"
+                .try_into()
+                .unwrap(),
+        )
+        .expect_err("unsupported algorithm");
+        // verify_digest(content, &"0123".try_into().unwrap()).expect_err("missing algorithm");
     }
 
     #[tokio::test]
