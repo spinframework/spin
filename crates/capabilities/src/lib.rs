@@ -54,6 +54,8 @@ const ALLOWED_OUTBOUND_HOSTS: &[&str] = &[
     "wasi:sockets/ip-name-lookup@0.3.0-rc-2026-03-15",
     "wasi:sockets/tcp-create-socket@0.2.6",
     "wasi:sockets/tcp@0.2.6",
+    "wasi:sockets/types@0.3.0",
+    "wasi:sockets/types@0.3.0-rc-2026-03-15",
     "wasi:sockets/udp-create-socket@0.2.6",
     "wasi:sockets/udp@0.2.6",
 ];

@@ -39,6 +39,8 @@ wit_bindgen::generate!({
         export wasi:filesystem/preopens@0.3.0;
         export wasi:sockets/ip-name-lookup@0.3.0-rc-2026-03-15;
         export wasi:sockets/ip-name-lookup@0.3.0;
+        export wasi:sockets/types@0.3.0-rc-2026-03-15;
+        export wasi:sockets/types@0.3.0;
         export fermyon:spin/llm@2.0.0;
         export fermyon:spin/redis@2.0.0;
         export fermyon:spin/mqtt@2.0.0;
@@ -103,11 +105,9 @@ impl exports::wasi::http0_3_0::client::Guest for Adapter {
         exports::wasi::http0_3_0::client::Response,
         exports::wasi::http0_3_0::client::ErrorCode,
     > {
-        Err(
-            exports::wasi::http0_3_0::client::ErrorCode::InternalError(Some(
-                format_deny_error("wasi:http/client"),
-            )),
-        )
+        Err(exports::wasi::http0_3_0::client::ErrorCode::InternalError(
+            Some(format_deny_error("wasi:http/client")),
+        ))
     }
 }
 impl exports::spin::key_value::key_value::GuestStore for Adapter {
@@ -1366,6 +1366,680 @@ impl exports::wasi::sockets0_3_0::ip_name_lookup::Guest for Adapter {
         Err(exports::wasi::sockets0_3_0::ip_name_lookup::ErrorCode::AccessDenied)
     }
 }
+impl exports::wasi::sockets0_3_0_rc_2026_03_15::types::GuestTcpSocket for Adapter {
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn create(
+        address_family: exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpAddressFamily,
+    ) -> Result<
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::TcpSocket,
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        Err(exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode::AccessDenied)
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn bind(
+        &self,
+        local_address: exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    async fn connect(
+        &self,
+        remote_address: exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn listen(
+        &self,
+    ) -> Result<
+        wit_bindgen::rt::async_support::StreamReader<
+            exports::wasi::sockets0_3_0_rc_2026_03_15::types::TcpSocket,
+        >,
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn send(
+        &self,
+        data: wit_bindgen::rt::async_support::StreamReader<u8>,
+    ) -> wit_bindgen::rt::async_support::FutureReader<
+        Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode>,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn receive(
+        &self,
+    ) -> (
+        wit_bindgen::rt::async_support::StreamReader<u8>,
+        wit_bindgen::rt::async_support::FutureReader<
+            Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode>,
+        >,
+    ) {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_local_address(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress,
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_remote_address(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress,
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_is_listening(&self) -> bool {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_address_family(
+        &self,
+    ) -> exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpAddressFamily {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_listen_backlog_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_keep_alive_enabled(
+        &self,
+    ) -> Result<bool, exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_keep_alive_enabled(
+        &self,
+        value: bool,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_keep_alive_idle_time(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::Duration,
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_keep_alive_idle_time(
+        &self,
+        value: exports::wasi::sockets0_3_0_rc_2026_03_15::types::Duration,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_keep_alive_interval(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::Duration,
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_keep_alive_interval(
+        &self,
+        value: exports::wasi::sockets0_3_0_rc_2026_03_15::types::Duration,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_keep_alive_count(
+        &self,
+    ) -> Result<u32, exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_keep_alive_count(
+        &self,
+        value: u32,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_hop_limit(
+        &self,
+    ) -> Result<u8, exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_hop_limit(
+        &self,
+        value: u8,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_receive_buffer_size(
+        &self,
+    ) -> Result<u64, exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_receive_buffer_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_send_buffer_size(
+        &self,
+    ) -> Result<u64, exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_send_buffer_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+}
+impl exports::wasi::sockets0_3_0_rc_2026_03_15::types::GuestUdpSocket for Adapter {
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn create(
+        address_family: exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpAddressFamily,
+    ) -> Result<
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::UdpSocket,
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        Err(exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode::AccessDenied)
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn bind(
+        &self,
+        local_address: exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn connect(
+        &self,
+        remote_address: exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn disconnect(
+        &self,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    async fn send(
+        &self,
+        data: _rt::Vec<u8>,
+        remote_address: Option<exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress>,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    async fn receive(
+        &self,
+    ) -> Result<
+        (
+            _rt::Vec<u8>,
+            exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress,
+        ),
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_local_address(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress,
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_remote_address(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpSocketAddress,
+        exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_address_family(
+        &self,
+    ) -> exports::wasi::sockets0_3_0_rc_2026_03_15::types::IpAddressFamily {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_unicast_hop_limit(
+        &self,
+    ) -> Result<u8, exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_unicast_hop_limit(
+        &self,
+        value: u8,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_receive_buffer_size(
+        &self,
+    ) -> Result<u64, exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_receive_buffer_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_send_buffer_size(
+        &self,
+    ) -> Result<u64, exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_send_buffer_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0_rc_2026_03_15::types::ErrorCode> {
+        unreachable!()
+    }
+}
+impl exports::wasi::sockets0_3_0_rc_2026_03_15::types::Guest for Adapter {
+    type TcpSocket = Adapter;
+    type UdpSocket = Adapter;
+}
+impl exports::wasi::sockets0_3_0::types::GuestTcpSocket for Adapter {
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn create(
+        address_family: exports::wasi::sockets0_3_0::types::IpAddressFamily,
+    ) -> Result<
+        exports::wasi::sockets0_3_0::types::TcpSocket,
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        Err(exports::wasi::sockets0_3_0::types::ErrorCode::AccessDenied)
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn bind(
+        &self,
+        local_address: exports::wasi::sockets0_3_0::types::IpSocketAddress,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    async fn connect(
+        &self,
+        remote_address: exports::wasi::sockets0_3_0::types::IpSocketAddress,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn listen(
+        &self,
+    ) -> Result<
+        wit_bindgen::rt::async_support::StreamReader<exports::wasi::sockets0_3_0::types::TcpSocket>,
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn send(
+        &self,
+        data: wit_bindgen::rt::async_support::StreamReader<u8>,
+    ) -> wit_bindgen::rt::async_support::FutureReader<
+        Result<(), exports::wasi::sockets0_3_0::types::ErrorCode>,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn receive(
+        &self,
+    ) -> (
+        wit_bindgen::rt::async_support::StreamReader<u8>,
+        wit_bindgen::rt::async_support::FutureReader<
+            Result<(), exports::wasi::sockets0_3_0::types::ErrorCode>,
+        >,
+    ) {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_local_address(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0::types::IpSocketAddress,
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_remote_address(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0::types::IpSocketAddress,
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_is_listening(&self) -> bool {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_address_family(&self) -> exports::wasi::sockets0_3_0::types::IpAddressFamily {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_listen_backlog_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_keep_alive_enabled(
+        &self,
+    ) -> Result<bool, exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_keep_alive_enabled(
+        &self,
+        value: bool,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_keep_alive_idle_time(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0::types::Duration,
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_keep_alive_idle_time(
+        &self,
+        value: exports::wasi::sockets0_3_0::types::Duration,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_keep_alive_interval(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0::types::Duration,
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_keep_alive_interval(
+        &self,
+        value: exports::wasi::sockets0_3_0::types::Duration,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_keep_alive_count(&self) -> Result<u32, exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_keep_alive_count(
+        &self,
+        value: u32,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_hop_limit(&self) -> Result<u8, exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_hop_limit(
+        &self,
+        value: u8,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_receive_buffer_size(
+        &self,
+    ) -> Result<u64, exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_receive_buffer_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_send_buffer_size(&self) -> Result<u64, exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_send_buffer_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+}
+impl exports::wasi::sockets0_3_0::types::GuestUdpSocket for Adapter {
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn create(
+        address_family: exports::wasi::sockets0_3_0::types::IpAddressFamily,
+    ) -> Result<
+        exports::wasi::sockets0_3_0::types::UdpSocket,
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        Err(exports::wasi::sockets0_3_0::types::ErrorCode::AccessDenied)
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn bind(
+        &self,
+        local_address: exports::wasi::sockets0_3_0::types::IpSocketAddress,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn connect(
+        &self,
+        remote_address: exports::wasi::sockets0_3_0::types::IpSocketAddress,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn disconnect(&self) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    async fn send(
+        &self,
+        data: _rt::Vec<u8>,
+        remote_address: Option<exports::wasi::sockets0_3_0::types::IpSocketAddress>,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    async fn receive(
+        &self,
+    ) -> Result<
+        (
+            _rt::Vec<u8>,
+            exports::wasi::sockets0_3_0::types::IpSocketAddress,
+        ),
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_local_address(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0::types::IpSocketAddress,
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_remote_address(
+        &self,
+    ) -> Result<
+        exports::wasi::sockets0_3_0::types::IpSocketAddress,
+        exports::wasi::sockets0_3_0::types::ErrorCode,
+    > {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_address_family(&self) -> exports::wasi::sockets0_3_0::types::IpAddressFamily {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_unicast_hop_limit(&self) -> Result<u8, exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_unicast_hop_limit(
+        &self,
+        value: u8,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_receive_buffer_size(
+        &self,
+    ) -> Result<u64, exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_receive_buffer_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn get_send_buffer_size(&self) -> Result<u64, exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+    #[allow(unused_variables)]
+    #[allow(async_fn_in_trait)]
+    fn set_send_buffer_size(
+        &self,
+        value: u64,
+    ) -> Result<(), exports::wasi::sockets0_3_0::types::ErrorCode> {
+        unreachable!()
+    }
+}
+impl exports::wasi::sockets0_3_0::types::Guest for Adapter {
+    type TcpSocket = Adapter;
+    type UdpSocket = Adapter;
+}
 impl exports::fermyon::spin2_0_0::llm::Guest for Adapter {
     #[allow(unused_variables)]
     #[allow(async_fn_in_trait)]
@@ -1739,13 +2413,20 @@ impl exports::wasi::keyvalue::atomics::Guest for Adapter {
 
     #[allow(unused_variables)]
     #[allow(async_fn_in_trait)]
-    fn increment(bucket: exports::wasi::keyvalue::atomics::BucketBorrow<'_>, key: _rt::String, delta: i64,) ->  ::core::result::Result<i64, exports::wasi::keyvalue::atomics::Error> {
+    fn increment(
+        bucket: exports::wasi::keyvalue::atomics::BucketBorrow<'_>,
+        key: _rt::String,
+        delta: i64,
+    ) -> ::core::result::Result<i64, exports::wasi::keyvalue::atomics::Error> {
         unreachable!()
     }
 
     #[allow(unused_variables)]
     #[allow(async_fn_in_trait)]
-    fn swap(cas: exports::wasi::keyvalue::atomics::Cas, value: _rt::Vec::<u8>,) ->  ::core::result::Result<(), exports::wasi::keyvalue::atomics::CasError> {
+    fn swap(
+        cas: exports::wasi::keyvalue::atomics::Cas,
+        value: _rt::Vec<u8>,
+    ) -> ::core::result::Result<(), exports::wasi::keyvalue::atomics::CasError> {
         unreachable!()
     }
 }
@@ -1753,13 +2434,24 @@ impl exports::wasi::keyvalue::atomics::Guest for Adapter {
 impl exports::wasi::keyvalue::atomics::GuestCas for Adapter {
     #[allow(unused_variables)]
     #[allow(async_fn_in_trait)]
-    fn new(bucket: exports::wasi::keyvalue::atomics::BucketBorrow<'_>, key: _rt::String,) ->  ::core::result::Result<exports::wasi::keyvalue::atomics::Cas, exports::wasi::keyvalue::atomics::Error> {
+    fn new(
+        bucket: exports::wasi::keyvalue::atomics::BucketBorrow<'_>,
+        key: _rt::String,
+    ) -> ::core::result::Result<
+        exports::wasi::keyvalue::atomics::Cas,
+        exports::wasi::keyvalue::atomics::Error,
+    > {
         unreachable!()
     }
 
     #[allow(unused_variables)]
     #[allow(async_fn_in_trait)]
-    fn current(&self,) ->  ::core::result::Result<::core::option::Option<_rt::Vec::<u8>>, exports::wasi::keyvalue::atomics::Error> {
+    fn current(
+        &self,
+    ) -> ::core::result::Result<
+        ::core::option::Option<_rt::Vec<u8>>,
+        exports::wasi::keyvalue::atomics::Error,
+    > {
         unreachable!()
     }
 }
@@ -1767,19 +2459,31 @@ impl exports::wasi::keyvalue::atomics::GuestCas for Adapter {
 impl exports::wasi::keyvalue::batch::Guest for Adapter {
     #[allow(unused_variables)]
     #[allow(async_fn_in_trait)]
-    fn get_many(bucket: exports::wasi::keyvalue::batch::BucketBorrow<'_>, keys: _rt::Vec::<_rt::String>,) ->  ::core::result::Result<_rt::Vec::<(_rt::String, ::core::option::Option<_rt::Vec::<u8>>,)>, exports::wasi::keyvalue::batch::Error> {
+    fn get_many(
+        bucket: exports::wasi::keyvalue::batch::BucketBorrow<'_>,
+        keys: _rt::Vec<_rt::String>,
+    ) -> ::core::result::Result<
+        _rt::Vec<(_rt::String, ::core::option::Option<_rt::Vec<u8>>)>,
+        exports::wasi::keyvalue::batch::Error,
+    > {
         unreachable!()
     }
 
     #[allow(unused_variables)]
     #[allow(async_fn_in_trait)]
-    fn set_many(bucket: exports::wasi::keyvalue::batch::BucketBorrow<'_>, key_values: _rt::Vec::<(_rt::String, _rt::Vec::<u8>,)>,) ->  ::core::result::Result<(), exports::wasi::keyvalue::batch::Error> {
+    fn set_many(
+        bucket: exports::wasi::keyvalue::batch::BucketBorrow<'_>,
+        key_values: _rt::Vec<(_rt::String, _rt::Vec<u8>)>,
+    ) -> ::core::result::Result<(), exports::wasi::keyvalue::batch::Error> {
         unreachable!()
     }
 
     #[allow(unused_variables)]
     #[allow(async_fn_in_trait)]
-    fn delete_many(bucket: exports::wasi::keyvalue::batch::BucketBorrow<'_>, keys: _rt::Vec::<_rt::String>,) ->  ::core::result::Result<(), exports::wasi::keyvalue::batch::Error> {
+    fn delete_many(
+        bucket: exports::wasi::keyvalue::batch::BucketBorrow<'_>,
+        keys: _rt::Vec<_rt::String>,
+    ) -> ::core::result::Result<(), exports::wasi::keyvalue::batch::Error> {
         unreachable!()
     }
 }

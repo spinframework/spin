@@ -13,10 +13,13 @@ const SPIN_DENY_ADAPTER_BYTES: &[u8] = include_bytes!("../deny_adapter.wasm");
 /// Given the raw bytes of a Wasm component (`source`) and an [`InheritConfiguration`]
 /// describing which capability sets should remain accessible, this function uses
 /// `wac-graph` to wire a bundled deny-all adapter into the component's imports.
-/// Interfaces on the same semver track as an entry in the allow set (derived from
-/// `inherits`) are left untouched so the host can satisfy them at runtime. All other
-/// matching imports are fulfilled by the deny adapter, which refuses every call
-/// (typically with an access-denied error).
+/// Imports of any version of an interface in an inherited capability set are left
+/// untouched so the host can satisfy them at runtime. All other matching imports are
+/// fulfilled by the deny adapter, which refuses every call (typically with an
+/// access-denied error).
+///
+/// Fails closed: an import of a capability interface that is neither inherited nor
+/// pluggable by the deny adapter (e.g. an unsupported version) is an error.
 ///
 /// Imports are matched on the interface they implement, so a named import such as
 /// `primary (implements spin:key-value/key-value@3.0.0)` is treated the same as a
@@ -63,9 +66,10 @@ pub fn apply_deny_adapter(
         let iface_name = types[*iface].id.as_deref().unwrap_or(import_name);
 
         // Skip interfaces that should be allowed (inherited from host).
+        let iface_base = unversioned(iface_name);
         if allow
             .iter()
-            .any(|allowed| are_semver_compatible(allowed, iface_name))
+            .any(|allowed| unversioned(allowed) == iface_base)
         {
             continue;
         }
@@ -86,6 +90,13 @@ pub fn apply_deny_adapter(
                 .is_ok()
         {
             plug_exports.push((plug_name.to_owned(), import_name.clone()));
+        } else if let Some(set) = capability_set(iface_base) {
+            // Left unplugged, the host would satisfy this import and bypass isolation.
+            anyhow::bail!(
+                "import `{import_name}` (`{iface_name}`) requires the `{set}` capability, \
+                 which is not inherited, and this interface version cannot be denied; \
+                 inherit `{set}` or use a supported version of the interface"
+            );
         }
     }
 
@@ -113,6 +124,17 @@ pub fn apply_deny_adapter(
 
     let bytes = graph.encode(Default::default())?;
     Ok(bytes)
+}
+
+fn unversioned(name: &str) -> &str {
+    name.split_once('@').map_or(name, |(base, _)| base)
+}
+
+fn capability_set(iface_base: &str) -> Option<&'static str> {
+    CAPABILITY_SETS
+        .iter()
+        .find(|(_, ifaces)| ifaces.iter().any(|i| unversioned(i) == iface_base))
+        .map(|(set, _)| *set)
 }
 
 fn allow_list(inherits: InheritConfiguration) -> Vec<&'static str> {
@@ -346,5 +368,76 @@ mod tests {
         let source = component(&[("env", Some(ENV_NEWER))]);
         let out = apply_deny_adapter(&source, some(&["key_value_stores"])).unwrap();
         assert_denied(&out, &["env"]);
+    }
+
+    // The host links these, so leaving them unplugged would bypass isolation.
+    #[test]
+    fn p3_socket_types_are_denied() {
+        for iface in [
+            "wasi:sockets/types@0.3.0",
+            "wasi:sockets/types@0.3.0-rc-2026-03-15",
+        ] {
+            let source = component(&[(iface, None)]);
+            let out = apply_deny_adapter(&source, InheritConfiguration::None).unwrap();
+            assert_denied(&out, &[iface]);
+        }
+    }
+
+    #[test]
+    fn p3_socket_types_are_allowed_when_inherited() {
+        let source = component(&[("wasi:sockets/types@0.3.0", None)]);
+        let out = apply_deny_adapter(&source, some(&["allowed_outbound_hosts"])).unwrap();
+        assert_eq!(out, source);
+    }
+
+    #[test]
+    fn unpluggable_capability_version_fails_closed() {
+        for iface in [
+            "wasi:http/outgoing-handler@0.2.0-rc-2023-10-18",
+            "wasi:sockets/tcp@0.2.0-rc-2023-11-10",
+            "wasi:cli/environment@0.2.0-rc-2023-11-10",
+            "wasi:filesystem/preopens@0.2.0-rc-2023-11-10",
+            "spin:key-value/key-value@4.0.0",
+        ] {
+            let source = component(&[("dep", Some(iface))]);
+            let err = apply_deny_adapter(&source, InheritConfiguration::None).unwrap_err();
+            assert!(err.to_string().contains(iface), "{iface}: {err}");
+        }
+    }
+
+    #[test]
+    fn unpluggable_capability_version_is_allowed_when_inherited() {
+        let source = component(&[("wasi:cli/environment@0.2.0-rc-2023-11-10", None)]);
+        let out = apply_deny_adapter(&source, some(&["environment"])).unwrap();
+        assert_eq!(out, source);
+    }
+
+    #[test]
+    fn incompatible_capability_import_fails_closed() {
+        let wat =
+            format!(r#"(component (import "{ENV}" (instance (export "not-in-wasi" (func)))))"#);
+        let source = wat::parse_str(&wat).unwrap();
+        assert!(apply_deny_adapter(&source, InheritConfiguration::None).is_err());
+    }
+
+    #[test]
+    fn adapter_exports_every_capability_interface() {
+        let mut types = Types::default();
+        let package = Package::from_bytes("adapter", None, SPIN_DENY_ADAPTER_BYTES, &mut types)
+            .expect("valid deny adapter");
+        let exports = &types[package.ty()].exports;
+        let missing: Vec<_> = CAPABILITY_SETS
+            .iter()
+            .flat_map(|(_, ifaces)| ifaces.iter())
+            .filter(|iface| {
+                !exports
+                    .keys()
+                    .any(|export| are_semver_compatible(export, iface))
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "deny adapter is missing exports: {missing:?}"
+        );
     }
 }
