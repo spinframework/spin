@@ -30,7 +30,7 @@ impl TryFrom<String> for ContentDigest {
         }
 
         let is_digest = match value.split_once(':') {
-            Some((scheme, rest)) => is_alpha(scheme) && is_hex(rest),
+            Some((scheme, rest)) => rest.len() == 64 && is_alpha(scheme) && is_hex(rest),
             None => false,
         };
         if is_digest {
@@ -164,15 +164,28 @@ mod tests {
 
     #[test]
     fn test_digest_cannot_contain_eeeevil_characters() {
-        ContentDigest::try_from("12345abcd")
+        ContentDigest::try_from("12345abcd").expect_err("bad length should be invalid for digest");
+        ContentDigest::try_from("1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd")
             .expect_err("missing scheme should be invalid for digest");
-        ContentDigest::try_from("sha123:12345abcd")
-            .expect("schemed alphanumeric should be valid for digest");
-        ContentDigest::try_from("/crimes").expect_err("/ should be invalid for digest");
-        ContentDigest::try_from("sha/123:123456abcd").expect_err("/ should be invalid in scheme");
-        ContentDigest::try_from("sha123:123456/abcd").expect_err("/ should be invalid in value");
+        ContentDigest::try_from(
+            "sha123:1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd",
+        )
+        .expect("schemed alphanumeric should be valid for digest");
+        ContentDigest::try_from("/1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abc")
+            .expect_err("/ should be invalid for digest");
+        ContentDigest::try_from(
+            "sha/123:1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd",
+        )
+        .expect_err("/ should be invalid in scheme");
+        ContentDigest::try_from(
+            "sha123:1234abcd1234abcd1234/abcd1234abcd1234abcd1234abcd1234abcd1234abc",
+        )
+        .expect_err("/ should be invalid in value");
         ContentDigest::try_from(".").expect_err(". should be invalid for digest");
         ContentDigest::try_from("sha123:..").expect_err(".. should be invalid for digest");
-        ContentDigest::try_from("sha123:../crimes").expect_err(".. should be invalid for digest");
+        ContentDigest::try_from(
+            "sha123:../1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234a",
+        )
+        .expect_err(".. should be invalid for digest");
     }
 }

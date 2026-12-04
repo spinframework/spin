@@ -880,7 +880,10 @@ mod test {
                 app.components[0].files[1].path = "a\\b.txt".into();
             }),
             ("unsupported Wasm digest", |app| {
-                app.components[1].source.content.digest = Some("sha512:abc".into());
+                app.components[1].source.content.digest = Some(
+                    "sha512:1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd"
+                        .into(),
+                );
             }),
             ("does not match its digest", |app| {
                 app.components[0].files[1].content.digest = Some(sha256_digest(b"other").into());
