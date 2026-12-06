@@ -11,7 +11,7 @@ on:
 concurrency: ${{ github.workflow }}-${{ github.ref }}
 
 env:
-  RUST_VERSION: '1.97'
+  RUST_VERSION: '1.98'
 
 jobs:
   build-and-sign:

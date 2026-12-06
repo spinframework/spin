@@ -11,3 +11,6 @@ spin-factors = { path = "../factors" }
 spin-sqlite-inproc = { path = "../sqlite-inproc" }
 spin-sqlite-libsql = { path = "../sqlite-libsql" }
 toml = { workspace = true }
+
+[lints]
+workspace = true

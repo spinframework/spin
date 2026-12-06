@@ -46,3 +46,6 @@ tokio = { workspace = true, features = ["macros", "rt"] }
 wasm-encoder = { workspace = true }
 wit-component = { workspace = true, features = ["dummy-module"] }
 wit-parser = { workspace = true }
+
+[lints]
+workspace = true

@@ -12,3 +12,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 spin-serde = { path = "../serde" }
 thiserror = { workspace = true }
+
+[lints]
+workspace = true

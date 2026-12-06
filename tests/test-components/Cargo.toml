@@ -7,3 +7,6 @@ edition = "2024"
 [build-dependencies]
 cargo_toml = "0.22"
 wit-component = { workspace = true }
+
+[lints]
+workspace = true

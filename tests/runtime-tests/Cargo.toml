@@ -15,3 +15,6 @@ log = "0.4"
 testing-framework = { path = "../testing-framework" }
 test-environment = { workspace = true }
 test-components = { path = "../test-components" }
+
+[lints]
+workspace = true

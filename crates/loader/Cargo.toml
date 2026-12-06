@@ -33,6 +33,9 @@ wasm-pkg-client = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
 ui-testing = { path = "../ui-testing" }
 
+[lints]
+workspace = true
+
 [features]
 default = ["async-io"]
 async-io = ["tokio/fs"]

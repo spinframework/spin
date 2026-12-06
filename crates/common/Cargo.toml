@@ -16,3 +16,6 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "time", "process"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 url = { workspace = true }
+
+[lints]
+workspace = true

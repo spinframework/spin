@@ -15,3 +15,6 @@ spin-locked-app = { path = "../locked-app" }
 toml = { workspace = true }
 spin-factors-test = { path = "../factors-test" }
 tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

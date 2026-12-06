@@ -21,6 +21,9 @@ spin-locked-app = { path = "../locked-app" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 wasmtime-wasi = { workspace = true }
 
+[lints]
+workspace = true
+
 [features]
 # Enables support for the `wasmtime::Store::call_hook` API which enables injecting custom
 # logic around all entries/exits from WebAssembly. This has a slight performance

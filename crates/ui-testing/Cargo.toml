@@ -10,3 +10,6 @@ dirs = { workspace = true }
 libtest-mimic = "0.7"
 snapbox = "0.4"
 tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

@@ -27,6 +27,9 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 ui-testing = { path = "../ui-testing" }
 
+[lints]
+workspace = true
+
 [[test]]
 name = "ui"
 path = "tests/ui.rs"

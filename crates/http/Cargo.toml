@@ -25,6 +25,9 @@ wasmtime-wasi-http = { workspace = true }
 [dev-dependencies]
 toml = { workspace = true }
 
+[lints]
+workspace = true
+
 [features]
 default = ["runtime"]
 runtime = ["dep:spin-app"]
