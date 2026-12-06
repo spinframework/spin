@@ -24,6 +24,9 @@ glob = { workspace = true }
 serde_json = { workspace = true }
 ui-testing = { path = "../ui-testing" }
 
+[lints]
+workspace = true
+
 [[test]]
 name = "ui"
 path = "tests/ui.rs"

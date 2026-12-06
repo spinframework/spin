@@ -20,3 +20,6 @@ spin-trigger = { path = "../../crates/trigger" }
 spin-trigger-http = { path = "../../crates/trigger-http" }
 tokio = { workspace = true }
 url = { workspace = true }
+
+[lints]
+workspace = true

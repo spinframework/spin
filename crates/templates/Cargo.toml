@@ -32,3 +32,6 @@ toml = { workspace = true }
 toml_edit = { workspace = true }
 url = { workspace = true }
 walkdir = { workspace = true }
+
+[lints]
+workspace = true

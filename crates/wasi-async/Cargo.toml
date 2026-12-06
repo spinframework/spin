@@ -8,3 +8,6 @@ edition.workspace = true
 anyhow = { workspace = true }
 spin-core = { path = "../core" }
 tokio = { workspace = true, features = ["sync"] }
+
+[lints]
+workspace = true

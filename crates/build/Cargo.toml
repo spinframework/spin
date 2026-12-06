@@ -19,3 +19,6 @@ tokio = { workspace = true, features = ["full"] }
 toml = { workspace = true }
 topological-sort = "0.2"
 tracing = { workspace = true }
+
+[lints]
+workspace = true

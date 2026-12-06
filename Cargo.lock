@@ -8993,7 +8993,6 @@ dependencies = [
  "openssl",
  "path-absolutize",
  "pathdiff",
- "pretty_assertions",
  "rand 0.10.2",
  "redis",
  "regex",

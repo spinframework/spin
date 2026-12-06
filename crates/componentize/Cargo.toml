@@ -31,3 +31,6 @@ toml = { workspace = true }
 wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
 wat = "1"
+
+[lints]
+workspace = true

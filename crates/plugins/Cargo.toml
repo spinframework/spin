@@ -23,3 +23,6 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "process", "rt", "macros"] }
 tracing = { workspace = true }
 url = { workspace = true, features = ["serde"] }
+
+[lints]
+workspace = true
