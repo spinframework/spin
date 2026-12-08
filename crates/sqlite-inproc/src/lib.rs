@@ -192,20 +192,27 @@ fn convert_row_capped(
     curr_result_bytes: &mut usize,
     max_result_bytes: usize,
 ) -> Result<sqlite::RowResult, sqlite::Error> {
+    use rusqlite::types::FromSql;
+
     let mut values = vec![];
     for column in 0.. {
-        let value = row.get::<usize, ValueWrapper>(column);
-        if let Err(rusqlite::Error::InvalidColumnIndex(_)) = value {
+        let value_ref = row.get_ref(column);
+        if let Err(rusqlite::Error::InvalidColumnIndex(_)) = value_ref {
             break;
         }
-        let value = value.map_err(io_error_v3)?.0;
+        let value_ref = value_ref.map_err(io_error_v3)?;
+        let predicted_size = predicted_size(value_ref);
 
-        *curr_result_bytes += value.memory_size();
+        *curr_result_bytes += predicted_size;
         if *curr_result_bytes > max_result_bytes {
             return Err(sqlite::Error::Io(format!(
                 "query result exceeds limit of {max_result_bytes} bytes"
             )));
         }
+
+        let value = ValueWrapper::column_result(value_ref)
+            .map_err(|e| io_error_v3(rusqlite::Error::from(e)))?;
+        let value = value.0;
 
         values.push(value);
     }
@@ -302,6 +309,18 @@ async fn execute_query_async(
     })
 }
 
+fn predicted_size<'a>(value: rusqlite::types::ValueRef<'a>) -> usize {
+    let enum_size = std::mem::size_of::<sqlite::Value>();
+    match value {
+        rusqlite::types::ValueRef::Null
+        | rusqlite::types::ValueRef::Integer(_)
+        | rusqlite::types::ValueRef::Real(_) => enum_size,
+        rusqlite::types::ValueRef::Text(items) | rusqlite::types::ValueRef::Blob(items) => {
+            enum_size + items.len()
+        }
+    }
+}
+
 fn convert_data(
     arguments: impl Iterator<Item = sqlite::Value>,
 ) -> impl Iterator<Item = rusqlite::types::Value> {
@@ -375,6 +394,22 @@ mod test {
         conn
     }
 
+    fn make_typey_table() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute(
+            "CREATE TABLE typey(f1 INTEGER, f2 READ, f3 TEXT, f4 BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO typey(f1, f2, f3, f4) VALUES (?, ?, ?, ?)",
+            rusqlite::params![123, 123.45, "biscuits", b"moar biscuits"],
+        )
+        .unwrap();
+
+        conn
+    }
+
     async fn discard_rows(mut res: QueryAsyncResult) -> Result<(), sqlite::Error> {
         // drain rows to completion
         while res.rows.recv().await.is_some() {}
@@ -423,5 +458,20 @@ mod test {
             .expect("query should have succeeded");
         let err = discard_rows(res).await;
         assert!(err.is_ok());
+    }
+
+    #[test]
+    fn types_are_inferred() {
+        let conn = make_typey_table();
+
+        let mx = Arc::new(Mutex::new(conn));
+        let res = execute_query(&mx, "SELECT f1, f2, f3, f4 FROM typey", vec![], 1000).unwrap();
+
+        assert!(matches!(res.rows[0].values[0], sqlite::Value::Integer(123)));
+        assert!(matches!(res.rows[0].values[1], sqlite::Value::Real(123.45)));
+        assert!(matches!(res.rows[0].values[2], sqlite::Value::Text(ref t) if t == "biscuits"));
+        assert!(
+            matches!(res.rows[0].values[3], sqlite::Value::Blob(ref b) if b == b"moar biscuits")
+        );
     }
 }
