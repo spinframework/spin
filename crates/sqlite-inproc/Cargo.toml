@@ -14,5 +14,8 @@ spin-wasi-async = { path = "../wasi-async" }
 spin-world = { path = "../world" }
 tokio = { workspace = true, features = ["rt", "sync"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+
 [lints]
 workspace = true
