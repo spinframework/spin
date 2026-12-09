@@ -56,17 +56,49 @@ pub fn range_pg_to_wit<T: Copy + postgres_range::Normalizable + PartialOrd>(
     (lower, upper)
 }
 
-pub fn range_wit_to_pg<T: postgres_range::Normalizable + PartialOrd>(
+pub fn range_wit_to_pg<T: postgres_range::Normalizable + RangeMax + PartialOrd>(
     value: WitRange<T>,
-) -> postgres_range::Range<T> {
+) -> anyhow::Result<postgres_range::Range<T>> {
     let (lower, upper) = value;
-    let lbound = lower.map(|(value, kind)| {
-        postgres_range::RangeBound::new(value, range_bound_kind_wit_to_pg(kind))
-    });
-    let ubound = upper.map(|(value, kind)| {
-        postgres_range::RangeBound::new(value, range_bound_kind_wit_to_pg(kind))
-    });
-    postgres_range::Range::new(lbound, ubound)
+
+    let lbound = wit_to_pg_bound_validated(lower, v4::RangeBoundKind::Exclusive)?;
+    let ubound = wit_to_pg_bound_validated(upper, v4::RangeBoundKind::Inclusive)?;
+
+    Ok(postgres_range::Range::new(lbound, ubound))
+}
+
+/// We need to be extra careful around max values because Range::new
+/// can assert on them (undocumented implementation detail). If only
+/// Rust had a facility for returning errors to the caller! If only!
+fn wit_to_pg_bound_validated<
+    T: postgres_range::Normalizable + RangeMax + PartialOrd,
+    S: postgres_range::BoundSided,
+>(
+    wit_value: Option<(T, v4::RangeBoundKind)>,
+    forbidden_bound_kind: v4::RangeBoundKind,
+) -> anyhow::Result<Option<postgres_range::RangeBound<S, T>>> {
+    wit_value
+        .map(|(value, kind)| {
+            if value == T::max() && kind == forbidden_bound_kind {
+                let bound_kind_text = match forbidden_bound_kind {
+                    v4::RangeBoundKind::Inclusive => "inclusive",
+                    v4::RangeBoundKind::Exclusive => "exclusive",
+                };
+                let bound_side_text = match S::side() {
+                    postgres_range::BoundSide::Upper => "upper",
+                    postgres_range::BoundSide::Lower => "lower",
+                };
+                Err(anyhow!(
+                    "maximum value is not allowed as {bound_kind_text} {bound_side_text} bound"
+                ))
+            } else {
+                Ok(postgres_range::RangeBound::<S, T>::new(
+                    value,
+                    range_bound_kind_wit_to_pg(kind),
+                ))
+            }
+        })
+        .transpose()
 }
 
 pub fn decimal_range_pg_to_wit(value: postgres_range::Range<RangeableDecimal>) -> WitRange<String> {
@@ -197,6 +229,22 @@ pub fn timestamp_wit_to_pg(value: i64) -> anyhow::Result<chrono::DateTime<chrono
         .ok_or_else(|| anyhow!("invalid epoch timestamp {value}"))
 }
 
+pub(crate) trait RangeMax {
+    fn max() -> Self;
+}
+
+impl RangeMax for i32 {
+    fn max() -> Self {
+        Self::MAX
+    }
+}
+
+impl RangeMax for i64 {
+    fn max() -> Self {
+        Self::MAX
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -314,5 +362,34 @@ mod test {
             "123456789.987654321",
             *arr[2].as_ref().expect("some should convert to some")
         );
+    }
+
+    #[test]
+    fn max_values_are_forbidden_in_lower_exclusive_and_upper_inclusive_bounds() {
+        range_wit_to_pg((Some((123, v4::RangeBoundKind::Exclusive)), None))
+            .expect("normal lbound should be allowed");
+        range_wit_to_pg((Some((123, v4::RangeBoundKind::Inclusive)), None))
+            .expect("normal lbound should be allowed");
+        range_wit_to_pg((Some((i32::MAX, v4::RangeBoundKind::Exclusive)), None))
+            .expect_err("max lbound exclusive should be forbidden");
+        range_wit_to_pg((Some((i32::MAX, v4::RangeBoundKind::Inclusive)), None))
+            .expect("max lbound inclusive should be allowed");
+        range_wit_to_pg((Some((i64::MAX, v4::RangeBoundKind::Exclusive)), None))
+            .expect_err("max lbound exclusive should be forbidden");
+        range_wit_to_pg((Some((i64::MAX, v4::RangeBoundKind::Inclusive)), None))
+            .expect("max lbound inclusive should be allowed");
+
+        range_wit_to_pg((None, Some((123, v4::RangeBoundKind::Exclusive))))
+            .expect("normal ubound should be allowed");
+        range_wit_to_pg((None, Some((123, v4::RangeBoundKind::Inclusive))))
+            .expect("normal ubound should be allowed");
+        range_wit_to_pg((None, Some((i32::MAX, v4::RangeBoundKind::Exclusive))))
+            .expect("max ubound exclusive should be allowed");
+        range_wit_to_pg((None, Some((i32::MAX, v4::RangeBoundKind::Inclusive))))
+            .expect_err("max ubound inclusive should be forbidden");
+        range_wit_to_pg((None, Some((i64::MAX, v4::RangeBoundKind::Exclusive))))
+            .expect("max ubound exclusive should be allowed");
+        range_wit_to_pg((None, Some((i64::MAX, v4::RangeBoundKind::Inclusive))))
+            .expect_err("max ubound inclusive should be forbidden");
     }
 }
