@@ -661,7 +661,7 @@ fn explain_file_mount_source_error(e: anyhow::Error, src: &Path) -> anyhow::Erro
 #[cfg(feature = "async-io")]
 async fn verified_download(
     url: &str,
-    digest: &str,
+    digest: &spin_common::sha256::ContentDigest,
     dest: &Path,
     convention: crate::http::DestinationConvention,
 ) -> Result<()> {
@@ -785,16 +785,17 @@ impl WasmLoader {
             digest.starts_with("sha256:"),
             "invalid `digest` {digest:?}; must start with 'sha256:'"
         );
-        let path = if let Ok(cached_path) = self.cache.wasm_file(digest) {
+        let digest = digest.try_into()?;
+        let path = if let Ok(cached_path) = self.cache.wasm_file(&digest) {
             cached_path
         } else {
             let _loading_permit = self.file_loading_permits.acquire().await?;
 
             self.cache.ensure_dirs().await?;
-            let dest = self.cache.wasm_path(digest);
+            let dest = self.cache.wasm_path(&digest);
             verified_download(
                 url,
-                digest,
+                &digest,
                 &dest,
                 crate::http::DestinationConvention::ContentIndexed,
             )
@@ -842,7 +843,7 @@ impl WasmLoader {
             .await?;
 
         let digest = match &release.content_digest {
-            wasm_pkg_client::ContentDigest::Sha256 { hex } => format!("sha256:{hex}"),
+            wasm_pkg_client::ContentDigest::Sha256 { hex } => format!("sha256:{hex}").try_into()?,
         };
 
         let path = if let Ok(cached_path) = self.cache.wasm_file(&digest) {

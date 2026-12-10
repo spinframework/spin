@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use oci_client::Reference;
 use oci_client::manifest::OciImageManifest;
-use spin_common::sha256::hex_digest_from_file;
+use spin_common::sha256::ContentDigest;
 use spin_common::ui::quoted_path;
 use spin_loader::cache::Cache;
 use spin_locked_app::locked::{ContentPath, ContentRef, LockedApp, LockedComponent};
@@ -180,7 +180,7 @@ async fn prepare_component(
 /// its digest: the lock must record what the directory holds.
 async fn copy_wasm(component: &mut LockedComponent, cache: &Cache, dir: &Path) -> Result<()> {
     for content in wasm_content_refs_mut(component) {
-        let digest = content_digest(content)?.to_owned();
+        let digest = content_digest(content)?;
         let source = wasm_source(&digest)?;
         let dest = dir.join(&source);
         if !dest.exists() {
@@ -215,14 +215,15 @@ async fn copy_files(component: &mut LockedComponent, cache: &Cache, dir: &Path) 
         let written = dir.join(&source);
         let digest = match &file.content.digest {
             Some(digest) => {
+                let digest = digest.try_into()?;
                 ensure!(
-                    matches_digest(&written, digest)?,
+                    matches_digest(&written, &digest)?,
                     "file {} does not match its digest {digest}",
                     quoted_path(&file.path)
                 );
-                digest.clone()
+                digest
             }
-            None => file_digest(&written)?,
+            None => ContentDigest::from_file(&written)?,
         };
         file.content = prepared_content(source, digest);
     }
@@ -230,11 +231,11 @@ async fn copy_files(component: &mut LockedComponent, cache: &Cache, dir: &Path) 
 }
 
 /// The content reference to a file of the prepared directory.
-fn prepared_content(source: String, digest: String) -> ContentRef {
+fn prepared_content(source: String, digest: spin_common::sha256::ContentDigest) -> ContentRef {
     ContentRef {
         source: Some(source),
         inline: None,
-        digest: Some(digest),
+        digest: Some(digest.into()),
     }
 }
 
@@ -338,13 +339,14 @@ fn check_file_path(path: &Path) -> Result<()> {
 
 /// The source a prepared lock records for a Wasm file: `wasm/<hex>.wasm`,
 /// named after its SHA-256 digest.
-fn wasm_source(digest: &str) -> Result<String> {
+fn wasm_source(digest: &spin_common::sha256::ContentDigest) -> Result<String> {
     let hex = digest
+        .as_ref()
         .strip_prefix("sha256:")
         .filter(|hex| {
             hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
-        .with_context(|| format!("unsupported Wasm digest {digest:?}: expected sha256:<hex>"))?;
+        .with_context(|| format!("unsupported Wasm digest {digest}: expected sha256:<hex>"))?;
     Ok(format!("{WASM_DIR}/{hex}.wasm"))
 }
 
@@ -359,16 +361,11 @@ fn asset_source(component_id: &str, path: &Path) -> String {
     format!("{ASSETS_DIR}/{component_id}/{}", names.join("/"))
 }
 
-/// The `sha256:<hex>` digest of a file.
-fn file_digest(path: &Path) -> Result<String> {
-    let hex = hex_digest_from_file(path)
-        .with_context(|| format!("failed to read {}", quoted_path(path)))?;
-    Ok(format!("sha256:{hex}"))
-}
-
 /// Whether the file matches its `sha256:<hex>` digest.
-fn matches_digest(path: &Path, digest: &str) -> Result<bool> {
-    Ok(file_digest(path)? == digest)
+fn matches_digest(path: &Path, expected: &spin_common::sha256::ContentDigest) -> Result<bool> {
+    let actual = ContentDigest::from_file(path)
+        .with_context(|| format!("failed to read {}", quoted_path(path)))?;
+    Ok(&actual == expected)
 }
 
 /// Reads the prepared application in `dir`, checks the directory against its
@@ -488,7 +485,7 @@ impl PreparedDir {
     /// checked against its digest once.
     fn load_wasm(&mut self, component: &mut LockedComponent) -> Result<()> {
         for content in wasm_content_refs_mut(component) {
-            let digest = content_digest(content)?.to_owned();
+            let digest = content_digest(content)?;
             let source = wasm_source(&digest)?;
             check_source(content, &source)?;
             ensure!(
@@ -516,7 +513,7 @@ impl PreparedDir {
         for file in &component.files {
             let source = asset_source(&component.id, &file.path);
             check_source(&file.content, &source)?;
-            let digest = content_digest(&file.content)?.to_owned();
+            let digest = content_digest(&file.content)?;
             sources.push((source, digest));
         }
 
@@ -601,7 +598,7 @@ fn check_source(content: &ContentRef, expected: &str) -> Result<()> {
 }
 
 /// Checks that the file matches its digest.
-fn check_digest(path: &Path, digest: &str) -> Result<()> {
+fn check_digest(path: &Path, digest: &spin_common::sha256::ContentDigest) -> Result<()> {
     ensure!(
         matches_digest(path, digest)?,
         "{} does not match its digest {digest}",
@@ -620,12 +617,12 @@ fn file_url(path: &Path) -> Result<String> {
 mod test {
     use std::path::PathBuf;
 
-    use spin_common::sha256::hex_digest_from_bytes;
+    use spin_common::sha256::ContentDigest;
 
     use super::*;
 
-    fn sha256_digest(bytes: &[u8]) -> String {
-        format!("sha256:{}", hex_digest_from_bytes(bytes))
+    fn sha256_digest(bytes: &[u8]) -> spin_common::sha256::ContentDigest {
+        ContentDigest::from_content(bytes)
     }
 
     struct Fixture {
@@ -663,7 +660,7 @@ mod test {
         /// Two components sharing a Wasm source; the first has a dependency,
         /// a trigger dependency, a cached file and an inline file.
         fn app(&self) -> Result<LockedApp> {
-            let wasm = |bytes: &[u8]| serde_json::json!({ "content_type": "application/wasm", "digest": sha256_digest(bytes) });
+            let wasm = |bytes: &[u8]| serde_json::json!({ "content_type": "application/wasm", "digest": sha256_digest(bytes).as_ref() });
             let mut app: LockedApp = serde_json::from_value(serde_json::json!({
                 "spin_lock_version": 1,
                 "metadata": { "origin": "vnd.fermyon.origin-oci:example.com/app:v1" },
@@ -674,7 +671,7 @@ mod test {
                         "source": wasm(&self.main_wasm),
                         "dependencies": { "test:dep": { "source": wasm(&self.dep_wasm) } },
                         "trigger_dependencies": { "middleware": [{ "source": wasm(&self.dep_wasm) }] },
-                        "files": [{ "digest": sha256_digest(&self.file), "path": "static/file.txt" }],
+                        "files": [{ "digest": sha256_digest(&self.file).as_ref(), "path": "static/file.txt" }],
                     },
                     { "id": "second", "source": wasm(&self.main_wasm) },
                 ],
@@ -753,8 +750,14 @@ mod test {
         }
 
         // Wasm: one file per digest, shared by the components that use it.
-        let main_rel = format!("wasm/{}.wasm", hex_digest_from_bytes(&f.main_wasm));
-        let dep_rel = format!("wasm/{}.wasm", hex_digest_from_bytes(&f.dep_wasm));
+        let main_rel = format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.main_wasm).unprefixed()
+        );
+        let dep_rel = format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.dep_wasm).unprefixed()
+        );
         let first = &app.components[0];
         assert_eq!(first.source.content_type, "application/wasm");
         let sources = [
@@ -771,7 +774,7 @@ mod test {
         ];
         for (content, (rel, bytes)) in sources.into_iter().zip(expected) {
             assert_eq!(content.source.as_deref(), Some(rel.as_str()));
-            assert_eq!(content.digest, Some(sha256_digest(bytes)));
+            assert_eq!(content.digest, Some(sha256_digest(bytes).into()));
             assert!(content.inline.is_none());
             assert_eq!(&std::fs::read(moved.join(rel))?, bytes);
         }
@@ -795,12 +798,12 @@ mod test {
                 (
                     "static/file.txt".to_owned(),
                     "assets/first/static/file.txt".to_owned(),
-                    sha256_digest(&f.file),
+                    sha256_digest(&f.file).into(),
                 ),
                 (
                     "inline.txt".to_owned(),
                     "assets/first/inline.txt".to_owned(),
-                    sha256_digest(b"inline"),
+                    sha256_digest(b"inline").into(),
                 ),
             ]
         );
@@ -877,10 +880,13 @@ mod test {
                 app.components[0].files[1].path = "a\\b.txt".into();
             }),
             ("unsupported Wasm digest", |app| {
-                app.components[1].source.content.digest = Some("sha512:abc".into());
+                app.components[1].source.content.digest = Some(
+                    "sha512:1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd"
+                        .into(),
+                );
             }),
             ("does not match its digest", |app| {
-                app.components[0].files[1].content.digest = Some(sha256_digest(b"other"));
+                app.components[0].files[1].content.digest = Some(sha256_digest(b"other").into());
             }),
             ("trigger dependencies outside its components", |app| {
                 let mut trigger: spin_locked_app::locked::LockedTrigger =
@@ -924,7 +930,7 @@ mod test {
                         .write_data(b"tampered", &sha256_digest(&f.file))
                         .await?
                 }
-                _ => std::fs::remove_file(f.cache.data_file(sha256_digest(&f.file))?)?,
+                _ => std::fs::remove_file(f.cache.data_file(&sha256_digest(&f.file))?)?,
             }
             let err = write_prepared(f.app()?, &f.cache, &f.dir())
                 .await
@@ -963,7 +969,7 @@ mod test {
     fn wasm_paths_need_sha256_digests() {
         let hex = "a".repeat(64);
         assert_eq!(
-            wasm_source(&format!("sha256:{hex}")).unwrap(),
+            wasm_source(&format!("sha256:{hex}").try_into().unwrap()).unwrap(),
             format!("wasm/{hex}.wasm")
         );
         for digest in [
@@ -973,7 +979,14 @@ mod test {
             format!("sha256:{}", "A".repeat(64)),
             format!("sha256:{}", &hex[1..]),
         ] {
-            assert!(wasm_source(&digest).is_err(), "{digest:?}");
+            assert!(
+                digest
+                    .as_str()
+                    .try_into()
+                    .and_then(|d| wasm_source(&d))
+                    .is_err(),
+                "{digest:?}"
+            );
         }
     }
 
@@ -1002,8 +1015,14 @@ mod test {
         // Files outside the component directories are not read.
         std::fs::write(moved.join("README"), "about this app")?;
         let app = load(&moved, true)?;
-        let main = moved.join(format!("wasm/{}.wasm", hex_digest_from_bytes(&f.main_wasm)));
-        let dep = moved.join(format!("wasm/{}.wasm", hex_digest_from_bytes(&f.dep_wasm)));
+        let main = moved.join(format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.main_wasm).unprefixed()
+        ));
+        let dep = moved.join(format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.dep_wasm).unprefixed()
+        ));
         let first = &app.components[0];
         assert_eq!(first.source.content_type, "application/wasm");
         let sources = [
@@ -1085,7 +1104,10 @@ mod test {
         let f = Fixture::new().await?;
         write_prepared(f.app()?, &f.cache, &f.dir()).await?;
         for rel in [
-            format!("wasm/{}.wasm", hex_digest_from_bytes(&f.dep_wasm)),
+            format!(
+                "wasm/{}.wasm",
+                ContentDigest::from_content(&f.dep_wasm).unprefixed()
+            ),
             "assets/first/static/file.txt".to_owned(),
         ] {
             let path = f.dir().join(&rel);
@@ -1109,7 +1131,10 @@ mod test {
     /// Checks that each breakage of a fresh prepared directory makes `load`
     /// fail with the expected message.
     async fn assert_refused(f: &Fixture, cases: Vec<(&str, DirBreakage)>) -> Result<()> {
-        let main = format!("wasm/{}.wasm", hex_digest_from_bytes(&f.main_wasm));
+        let main = format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.main_wasm).unprefixed()
+        );
         let file = "assets/first/static/file.txt";
         for (i, (expected, break_dir)) in cases.into_iter().enumerate() {
             let dir = f.base.path().join(format!("case-{i}"));
@@ -1127,7 +1152,10 @@ mod test {
     #[tokio::test]
     async fn directories_that_do_not_match_their_lock_are_refused() -> Result<()> {
         let f = Fixture::new().await?;
-        let dep = format!("wasm/{}.wasm", hex_digest_from_bytes(&f.dep_wasm));
+        let dep = format!(
+            "wasm/{}.wasm",
+            ContentDigest::from_content(&f.dep_wasm).unprefixed()
+        );
         let cases: Vec<(&str, DirBreakage)> = vec![
             ("is not a prepared application", |dir, _, _| {
                 std::fs::remove_file(dir.join(PREPARED_LOCK_FILE)).unwrap();

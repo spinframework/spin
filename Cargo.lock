@@ -9075,6 +9075,7 @@ dependencies = [
  "clap",
  "dirs 6.0.0",
  "futures",
+ "regex",
  "sha2 0.10.9",
  "tempfile",
  "tokio",

@@ -29,7 +29,7 @@ pub enum DestinationConvention {
 /// then moved to `dest`.
 pub async fn verified_download(
     url: &str,
-    digest: &str,
+    digest: &spin_common::sha256::ContentDigest,
     dest: &Path,
     convention: DestinationConvention,
 ) -> Result<()> {
@@ -44,12 +44,12 @@ pub async fn verified_download(
 pub(crate) async fn verified_download_stream<E: Into<anyhow::Error>>(
     mut stm: std::pin::Pin<Box<dyn futures::Stream<Item = Result<bytes::Bytes, E>> + Send>>,
     source: &str,
-    digest: &str,
+    digest: &spin_common::sha256::ContentDigest,
     dest: &Path,
     convention: DestinationConvention,
 ) -> anyhow::Result<()> {
     // Prepare tempfile destination
-    let prefix = format!("download-{}", digest.replace(':', "-"));
+    let prefix = format!("download-{}", digest.safe_name().as_ref());
     let dest_dir = dest.parent().context("invalid dest")?;
     let (temp_file, temp_path) = tempfile::NamedTempFile::with_prefix_in(prefix, dest_dir)
         .context("error creating download tempfile")?

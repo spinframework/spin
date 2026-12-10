@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use path_absolutize::Absolutize;
 use reqwest::{Client, header::HeaderMap};
 use serde::Serialize;
-use spin_common::sha256;
+use spin_common::sha256::ContentDigest;
 use std::{
     cmp::Ordering,
     fs::{self, File},
@@ -510,9 +510,9 @@ async fn download_plugin(
 }
 
 fn verify_checksum(plugin_file: &Path, expected_sha256: &str) -> Result<()> {
-    let actual_sha256 = sha256::hex_digest_from_file(plugin_file)
+    let actual_sha256 = ContentDigest::from_file(plugin_file)
         .with_context(|| format!("Cannot get digest for {}", plugin_file.display()))?;
-    if actual_sha256 == expected_sha256 {
+    if actual_sha256.unprefixed() == expected_sha256 {
         tracing::info!("Package checksum verified successfully");
         Ok(())
     } else {
