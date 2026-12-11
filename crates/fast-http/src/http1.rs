@@ -689,9 +689,6 @@ async fn read_chunked<S: AsyncRead + Unpin>(
 ) -> Result<(Vec<u8>, usize), u16> {
     let mut out = Vec::new();
     let mut cursor = body_start;
-    let max_wire_bytes = body_start
-        .saturating_add(MAX_BODY_BYTES)
-        .saturating_add(MAX_HEADER_BYTES);
     loop {
         // Read chunk-size line with strict byte bound to prevent unbounded memory growth.
         let size_end = loop {
@@ -703,9 +700,6 @@ async fn read_chunked<S: AsyncRead + Unpin>(
             }
             if rbuf.len().saturating_sub(cursor) > MAX_CHUNK_LINE_BYTES {
                 return Err(400);
-            }
-            if rbuf.len() > max_wire_bytes {
-                return Err(413);
             }
             match tokio::time::timeout(READ_TIMEOUT, stream.read(tmp)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(400),
@@ -746,9 +740,6 @@ async fn read_chunked<S: AsyncRead + Unpin>(
             .checked_add(chunk_len)
             .and_then(|n| n.checked_add(2))
             .ok_or(413u16)?;
-        if chunk_end > max_wire_bytes {
-            return Err(413);
-        }
         while rbuf.len() < chunk_end {
             match tokio::time::timeout(READ_TIMEOUT, stream.read(tmp)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(400),
@@ -760,6 +751,15 @@ async fn read_chunked<S: AsyncRead + Unpin>(
         }
         out.extend_from_slice(&rbuf[cursor..cursor + chunk_len]);
         cursor = chunk_end;
+        // Reclaim already-decoded chunk bytes from `rbuf` (preserving `..body_start` headers
+        // and any pipelined bytes past `cursor`) so chunk framing never inflates memory.
+        if cursor == rbuf.len() {
+            rbuf.truncate(body_start);
+            cursor = body_start;
+        } else if cursor - body_start >= 64 * 1024 {
+            rbuf.drain(body_start..cursor);
+            cursor = body_start;
+        }
     }
 }
 
