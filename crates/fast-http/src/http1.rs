@@ -510,13 +510,13 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
         }
 
         // Read body if present
+        let mut chunked_body: Option<Vec<u8>> = None;
         let (body_slice_range, consumed) = if head.chunked {
             let mut tmp = [0u8; 8192];
             match read_chunked(&mut stream, &mut rbuf, head.body_start, &mut tmp).await {
                 Ok((decoded, consumed)) => {
-                    let start = rbuf.len();
-                    rbuf.extend_from_slice(&decoded);
-                    ((start..rbuf.len()), consumed)
+                    chunked_body = Some(decoded);
+                    ((0..0), consumed)
                 }
                 Err(code) => {
                     write_simple_error(&mut wbuf, code, reason(code).as_bytes());
@@ -543,7 +543,7 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
             method: &rbuf[..head.method_end],
             target: &rbuf[head.target_start..head.target_end],
             raw_headers: &rbuf[head.headers_start..head.headers_end],
-            body: &rbuf[body_slice_range.clone()],
+            body: chunked_body.as_deref().unwrap_or(&rbuf[body_slice_range]),
         };
 
         dispatch_http_request(&state, req, client_addr, false, &mut wbuf).await;
@@ -555,9 +555,6 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
 
         if !head.keep_alive {
             return;
-        }
-        if head.chunked {
-            rbuf.truncate(consumed);
         }
         if consumed == rbuf.len() {
             rbuf.clear();
@@ -629,12 +626,12 @@ async fn serve_generic_conn<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
 
+        let mut chunked_body: Option<Vec<u8>> = None;
         let (body_slice_range, consumed) = if head.chunked {
             match read_chunked(&mut stream, &mut rbuf, head.body_start, &mut tmp).await {
                 Ok((decoded, consumed)) => {
-                    let start = rbuf.len();
-                    rbuf.extend_from_slice(&decoded);
-                    ((start..rbuf.len()), consumed)
+                    chunked_body = Some(decoded);
+                    ((0..0), consumed)
                 }
                 Err(code) => {
                     write_simple_error(&mut wbuf, code, reason(code).as_bytes());
@@ -657,7 +654,7 @@ async fn serve_generic_conn<S: AsyncRead + AsyncWrite + Unpin>(
             method: &rbuf[..head.method_end],
             target: &rbuf[head.target_start..head.target_end],
             raw_headers: &rbuf[head.headers_start..head.headers_end],
-            body: &rbuf[body_slice_range],
+            body: chunked_body.as_deref().unwrap_or(&rbuf[body_slice_range]),
         };
 
         dispatch_http_request(&state, req, client_addr, is_tls, &mut wbuf).await;
@@ -667,9 +664,6 @@ async fn serve_generic_conn<S: AsyncRead + AsyncWrite + Unpin>(
         }
         if !head.keep_alive {
             return;
-        }
-        if head.chunked {
-            rbuf.truncate(consumed);
         }
         if consumed == rbuf.len() {
             rbuf.clear();
