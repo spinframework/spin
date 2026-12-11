@@ -78,6 +78,7 @@ impl Factor for VariablesFactor {
     }
 }
 
+#[derive(Clone)]
 pub struct AppState {
     expression_resolver: Arc<ExpressionResolver>,
 }
@@ -93,6 +94,16 @@ impl AppState {
 
     pub fn expression_resolver(&self) -> &Arc<ExpressionResolver> {
         &self.expression_resolver
+    }
+
+    /// Build a standalone Variables [`InstanceState`] for a component outside `FactorsExecutor`
+    /// (used by `spin-fast-http` to preserve identical variable resolution and component ACLs).
+    pub fn build_instance_state(&self, component_id: &str) -> InstanceState {
+        InstanceState {
+            component_id: component_id.to_owned(),
+            expression_resolver: self.expression_resolver.clone(),
+            otel: OtelFactorState::default(),
+        }
     }
 }
 

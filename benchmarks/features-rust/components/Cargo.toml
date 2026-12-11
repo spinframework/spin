@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "feat-variables",
+    "feat-kv",
+    "feat-sqlite",
+    "feat-pg",
+    "feat-mysql",
+    "feat-redis",
+    "feat-outbound-http",
+]
+
+[workspace.dependencies]
+http = "1.3.1"
+spin-sdk = "8.0.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

@@ -415,9 +415,31 @@ pub fn is_eligible_wasip3_component(wasm: &[u8]) -> Result<bool> {
     is_eligible_wasip3_component_with_sqlite(wasm, false)
 }
 
+/// Which optional Spin factors are available to link into a fast WASIp3 component.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FastFactorFlags {
+    pub sqlite: bool,
+    pub variables: bool,
+    pub key_value: bool,
+}
+
 /// Same as [`is_eligible_wasip3_component`], optionally permitting Spin SQLite imports
 /// (`fermyon:spin/sqlite@1.0.0`, `fermyon:spin/sqlite@2.0.0`, `spin:sqlite/sqlite@3.*`).
 pub fn is_eligible_wasip3_component_with_sqlite(wasm: &[u8], allow_sqlite: bool) -> Result<bool> {
+    is_eligible_wasip3_component_with_factors(
+        wasm,
+        FastFactorFlags {
+            sqlite: allow_sqlite,
+            ..Default::default()
+        },
+    )
+}
+
+/// Same as [`is_eligible_wasip3_component`], optionally permitting the specified Spin factors.
+pub fn is_eligible_wasip3_component_with_factors(
+    wasm: &[u8],
+    factors: FastFactorFlags,
+) -> Result<bool> {
     if !wasm.starts_with(b"\0asm\x0d\0") {
         return Ok(false);
     }
@@ -442,7 +464,7 @@ pub fn is_eligible_wasip3_component_with_sqlite(wasm: &[u8], allow_sqlite: bool)
                 for imp in reader {
                     let imp = imp?;
                     let name = imp.name.name;
-                    if !is_supported_wasip3_component_import(name, allow_sqlite) {
+                    if !is_supported_wasip3_component_import(name, factors) {
                         tracing::debug!(
                             import = name,
                             "spin-fast-http: unsupported WASIp3 component import, falling back"
@@ -465,7 +487,7 @@ pub fn is_eligible_wasip3_component_with_sqlite(wasm: &[u8], allow_sqlite: bool)
     Ok(has_p3_handler_export)
 }
 
-fn is_supported_wasip3_component_import(name: &str, allow_sqlite: bool) -> bool {
+fn is_supported_wasip3_component_import(name: &str, factors: FastFactorFlags) -> bool {
     // Allow standard WASI Preview 2 and Preview 3 interfaces provided by
     // `wasmtime_wasi::{p2, p3}` and `wasmtime_wasi_http::p3`.
     // Reject outbound HTTP client (`wasi:http/client@0.3.*`,
@@ -474,10 +496,28 @@ fn is_supported_wasip3_component_import(name: &str, allow_sqlite: bool) -> bool 
     if name.starts_with("wasi:http/client@") || name.starts_with("wasi:http/outgoing-handler@") {
         return false;
     }
-    if allow_sqlite
+    if factors.sqlite
         && (name == "fermyon:spin/sqlite"
             || name == "fermyon:spin/sqlite@2.0.0"
             || name.starts_with("spin:sqlite/sqlite@3."))
+    {
+        return true;
+    }
+    if factors.variables
+        && (name == "fermyon:spin/config"
+            || name == "fermyon:spin/variables@2.0.0"
+            || name.starts_with("wasi:config/store@")
+            || name.starts_with("spin:variables/variables@3."))
+    {
+        return true;
+    }
+    if factors.key_value
+        && (name == "fermyon:spin/key-value"
+            || name == "fermyon:spin/key-value@2.0.0"
+            || name.starts_with("spin:key-value/key-value@3.")
+            || name.starts_with("wasi:keyvalue/store@")
+            || name.starts_with("wasi:keyvalue/batch@")
+            || name.starts_with("wasi:keyvalue/atomics@"))
     {
         return true;
     }
@@ -529,22 +569,60 @@ mod tests {
     }
 
     #[test]
-    fn wasip3_sqlite_import_gating() {
+    fn wasip3_factor_import_gating() {
+        let none = FastFactorFlags::default();
+        let all = FastFactorFlags {
+            sqlite: true,
+            variables: true,
+            key_value: true,
+        };
         assert!(!is_supported_wasip3_component_import(
             "spin:sqlite/sqlite@3.1.0",
-            false
+            none
         ));
         assert!(is_supported_wasip3_component_import(
             "spin:sqlite/sqlite@3.1.0",
-            true
+            all
         ));
         assert!(is_supported_wasip3_component_import(
             "fermyon:spin/sqlite@2.0.0",
-            true
+            all
+        ));
+        assert!(!is_supported_wasip3_component_import(
+            "spin:variables/variables@3.0.0",
+            none
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "spin:variables/variables@3.0.0",
+            all
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "fermyon:spin/variables@2.0.0",
+            all
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "wasi:config/store@0.2.0-draft-2024-09-27",
+            all
+        ));
+        assert!(!is_supported_wasip3_component_import(
+            "spin:key-value/key-value@3.0.0",
+            none
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "spin:key-value/key-value@3.0.0",
+            all
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "fermyon:spin/key-value@2.0.0",
+            all
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "wasi:keyvalue/store@0.2.0-draft2",
+            all
         ));
         assert!(!is_supported_wasip3_component_import(
             "wasi:http/client@0.3.0",
-            true
+            all
         ));
     }
 }

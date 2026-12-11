@@ -95,6 +95,10 @@ pub struct HttpServer<F: RuntimeFactors> {
     output_format: OutputFormat,
     /// Hard Wasmtime request deadline for direct HTTP executor paths.
     request_deadline: Option<Duration>,
+    /// WASIp3-only per-request timeout (honors `--request-timeout`).
+    wasip3_request_timeout: Option<Duration>,
+    /// Maximum instance reuse count for fast-path pools (honors `--max-instance-reuse-count`).
+    max_instance_reuse_count: Option<usize>,
     /// Request router.
     router: Router,
     /// The app being triggered.
@@ -195,6 +199,16 @@ impl<F: RuntimeFactors> HttpServer<F> {
             component_handler_types,
             output_format,
             request_deadline: reuse_config.request_deadline,
+            wasip3_request_timeout: reuse_config.request_timeout.map(|r| match r {
+                crate::Range::Value(d) => d,
+                // `Range::Bounds(lo, hi)` is half-open `[lo, hi)`, so clamp strictly below `hi`.
+                crate::Range::Bounds(lo, hi) => hi.saturating_sub(Duration::from_nanos(1)).max(lo),
+            }),
+            max_instance_reuse_count: Some(match reuse_config.max_instance_reuse_count {
+                crate::Range::Value(v) => v,
+                // `Range::Bounds(lo, hi)` is half-open `[lo, hi)`, so the max inclusive count is `hi - 1`.
+                crate::Range::Bounds(lo, hi) => hi.saturating_sub(1).max(lo),
+            }),
         })
     }
 
@@ -442,6 +456,18 @@ impl<F: RuntimeFactors> HttpServer<F> {
             .app_state::<spin_factor_sqlite::SqliteFactor>()
             .ok()
             .cloned();
+        let variables_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_variables::VariablesFactor>()
+            .ok()
+            .cloned();
+        let key_value_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_key_value::KeyValueFactor>()
+            .ok()
+            .cloned();
 
         let cfg = spin_fast_http::FastHttpServerConfig {
             listen_addr: self.listen_addr,
@@ -452,9 +478,12 @@ impl<F: RuntimeFactors> HttpServer<F> {
             static_responses,
             app_info_json,
             tls_acceptor,
-            max_reuse_count: None,
+            max_reuse_count: self.max_instance_reuse_count,
             request_timeout: self.request_deadline,
+            wasip3_request_timeout: self.wasip3_request_timeout,
             sqlite_app_state,
+            variables_app_state,
+            key_value_app_state,
         };
 
         match spin_fast_http::FastHttpServer::try_build(cfg)? {

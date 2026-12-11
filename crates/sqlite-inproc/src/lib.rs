@@ -182,6 +182,14 @@ impl InProcConnection {
 
         if matches!(self.location, InProcDatabaseLocation::Path(_)) {
             let _ = connection.busy_timeout(std::time::Duration::from_secs(5));
+            // Enable WAL + relaxed sync + memory temp store + mmap on file-backed DBs for
+            // concurrent multi-core reads without writer stalls; ignore errors on read-only DBs.
+            let _ = connection.execute_batch(
+                "PRAGMA journal_mode = WAL;\
+                 PRAGMA synchronous = NORMAL;\
+                 PRAGMA temp_store = MEMORY;\
+                 PRAGMA mmap_size = 268435456;",
+            );
         }
 
         let allow_attach_file = self.allow_attach_file;

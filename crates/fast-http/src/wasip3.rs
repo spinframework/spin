@@ -35,18 +35,25 @@ use crate::imports::{SpinRouteMeta, is_spin_synthetic_header};
 use crate::mailbox::{push_status_line, push_u64_decimal};
 use crate::pool::{ComponentPoolConfig, RequestSlice};
 
+/// Optional Spin factor app states available on the fast WASIp3 path.
+#[derive(Clone, Default)]
+pub struct FastFactorStates {
+    pub sqlite: Option<spin_factor_sqlite::AppState>,
+    pub variables: Option<spin_factor_variables::AppState>,
+    pub key_value: Option<spin_factor_key_value::AppState>,
+}
+
 pub struct P3Host {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
     sqlite: Option<spin_factor_sqlite::InstanceState>,
+    variables: Option<spin_factor_variables::InstanceState>,
+    key_value: Option<spin_factor_key_value::KeyValueDispatch>,
 }
 
 impl P3Host {
-    fn new(
-        env: &[(String, String)],
-        sqlite: Option<(&spin_factor_sqlite::AppState, &str)>,
-    ) -> Self {
+    fn new(env: &[(String, String)], factors: &FastFactorStates, component_id: &str) -> Self {
         let mut builder = WasiCtxBuilder::new();
         for (k, v) in env {
             builder.env(k, v);
@@ -55,7 +62,18 @@ impl P3Host {
             table: ResourceTable::new(),
             wasi: builder.build(),
             http: WasiHttpCtx::new(),
-            sqlite: sqlite.map(|(state, comp_id)| state.build_instance_state(comp_id)),
+            sqlite: factors
+                .sqlite
+                .as_ref()
+                .map(|s| s.build_instance_state(component_id)),
+            variables: factors
+                .variables
+                .as_ref()
+                .map(|s| s.build_instance_state(component_id)),
+            key_value: factors
+                .key_value
+                .as_ref()
+                .map(|s| s.build_instance_state(component_id)),
         }
     }
 }
@@ -84,9 +102,10 @@ pub struct WasiP3Compiled {
     pub pre: ServicePre<P3Host>,
     pub component_id: Arc<str>,
     pub env: Arc<Vec<(String, String)>>,
-    pub sqlite_app_state: Option<spin_factor_sqlite::AppState>,
+    pub factors: FastFactorStates,
     pub max_reuse_count: usize,
     pub pool_capacity: usize,
+    pub request_timeout: Option<std::time::Duration>,
 }
 
 enum P3Body {
@@ -248,11 +267,10 @@ impl P3WorkerPool {
     }
 
     pub async fn instantiate_from(compiled: &WasiP3Compiled) -> Result<P3Instance> {
-        let sqlite = compiled
-            .sqlite_app_state
-            .as_ref()
-            .map(|s| (s, compiled.component_id.as_ref()));
-        let mut store = Store::new(&compiled.engine, P3Host::new(&compiled.env, sqlite));
+        let mut store = Store::new(
+            &compiled.engine,
+            P3Host::new(&compiled.env, &compiled.factors, &compiled.component_id),
+        );
         let service = compiled
             .pre
             .instantiate_async(&mut store)
@@ -478,13 +496,28 @@ async fn handle_one_p3(
 }
 
 pub fn compile_wasip3(wasm_bytes: &[u8], cfg: ComponentPoolConfig) -> Result<Arc<WasiP3Compiled>> {
-    compile_wasip3_with_sqlite(wasm_bytes, cfg, None)
+    compile_wasip3_with_factors(wasm_bytes, cfg, FastFactorStates::default())
 }
 
 pub fn compile_wasip3_with_sqlite(
     wasm_bytes: &[u8],
     cfg: ComponentPoolConfig,
     sqlite_app_state: Option<spin_factor_sqlite::AppState>,
+) -> Result<Arc<WasiP3Compiled>> {
+    compile_wasip3_with_factors(
+        wasm_bytes,
+        cfg,
+        FastFactorStates {
+            sqlite: sqlite_app_state,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn compile_wasip3_with_factors(
+    wasm_bytes: &[u8],
+    cfg: ComponentPoolConfig,
+    factors: FastFactorStates,
 ) -> Result<Arc<WasiP3Compiled>> {
     let mut wcfg = Config::new();
     wcfg.cranelift_opt_level(OptLevel::Speed);
@@ -522,7 +555,7 @@ pub fn compile_wasip3_with_sqlite(
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)
         .map_err(|e| anyhow!("wasip3 linker http p3: {e:?}"))?;
 
-    if sqlite_app_state.is_some() {
+    if factors.sqlite.is_some() {
         spin_world::v1::sqlite::add_to_linker::<P3Host, spin_factor_sqlite::SqliteFactorData>(
             &mut linker,
             |host| host.sqlite.as_mut().expect("sqlite state initialized"),
@@ -542,6 +575,94 @@ pub fn compile_wasip3_with_sqlite(
         .map_err(|e| anyhow!("wasip3 linker sqlite v3: {e:?}"))?;
     }
 
+    if factors.variables.is_some() {
+        spin_world::v1::config::add_to_linker::<P3Host, spin_factor_variables::VariablesFactorData>(
+            &mut linker,
+            |host| host.variables.as_mut().expect("variables state initialized"),
+        )
+        .map_err(|e| anyhow!("wasip3 linker variables v1: {e:?}"))?;
+        spin_world::v2::variables::add_to_linker::<
+            P3Host,
+            spin_factor_variables::VariablesFactorData,
+        >(&mut linker, |host| {
+            host.variables
+                .as_mut()
+                .expect("variables state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker variables v2: {e:?}"))?;
+        spin_world::wasi::config::store::add_to_linker::<
+            P3Host,
+            spin_factor_variables::VariablesFactorData,
+        >(&mut linker, |host| {
+            host.variables
+                .as_mut()
+                .expect("variables state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker wasi:config: {e:?}"))?;
+        spin_world::spin::variables::variables::add_to_linker::<
+            P3Host,
+            spin_factor_variables::VariablesFactorData,
+        >(&mut linker, |host| {
+            host.variables
+                .as_mut()
+                .expect("variables state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker variables v3: {e:?}"))?;
+    }
+
+    if factors.key_value.is_some() {
+        spin_world::v1::key_value::add_to_linker::<
+            P3Host,
+            spin_factor_key_value::KeyValueFactorData,
+        >(&mut linker, |host| {
+            host.key_value.as_mut().expect("key_value state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker key_value v1: {e:?}"))?;
+        spin_world::v2::key_value::add_to_linker::<
+            P3Host,
+            spin_factor_key_value::KeyValueFactorData,
+        >(&mut linker, |host| {
+            host.key_value.as_mut().expect("key_value state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker key_value v2: {e:?}"))?;
+        spin_world::spin::key_value::key_value::add_to_linker::<
+            P3Host,
+            spin_factor_key_value::KeyValueFactorData,
+        >(&mut linker, |host| {
+            host.key_value
+                .as_mut()
+                .expect("key_value state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker key_value v3: {e:?}"))?;
+        spin_world::wasi::keyvalue::store::add_to_linker::<
+            P3Host,
+            spin_factor_key_value::KeyValueFactorData,
+        >(&mut linker, |host| {
+            host.key_value
+                .as_mut()
+                .expect("key_value state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker wasi:keyvalue/store: {e:?}"))?;
+        spin_world::wasi::keyvalue::batch::add_to_linker::<
+            P3Host,
+            spin_factor_key_value::KeyValueFactorData,
+        >(&mut linker, |host| {
+            host.key_value
+                .as_mut()
+                .expect("key_value state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker wasi:keyvalue/batch: {e:?}"))?;
+        spin_world::wasi::keyvalue::atomics::add_to_linker::<
+            P3Host,
+            spin_factor_key_value::KeyValueFactorData,
+        >(&mut linker, |host| {
+            host.key_value
+                .as_mut()
+                .expect("key_value state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker wasi:keyvalue/atomics: {e:?}"))?;
+    }
+
     let instance_pre = linker
         .instantiate_pre(&component)
         .map_err(|e| anyhow!("wasip3 instantiate_pre: {e:?}"))?;
@@ -553,9 +674,10 @@ pub fn compile_wasip3_with_sqlite(
         pre,
         component_id: Arc::from(cfg.id),
         env: Arc::new(cfg.env),
-        sqlite_app_state,
+        factors,
         max_reuse_count: cfg.max_reuse_count,
         pool_capacity: cfg.pool_capacity,
+        request_timeout: cfg.request_timeout,
     }))
 }
 
@@ -819,7 +941,7 @@ pub async fn execute_wasip3(
         return P3ExecResult::Buffered(500, false);
     }
 
-    let res = poll_fn(|cx| {
+    let wait_outcome = poll_fn(|cx| {
         let mut s = inst.slot.borrow_mut();
         if let Some(outcome) = s.res.take() {
             Poll::Ready(Ok(outcome))
@@ -829,8 +951,26 @@ pub async fn execute_wasip3(
             s.caller_waker = Some(cx.waker().clone());
             Poll::Pending
         }
-    })
-    .await;
+    });
+    let res = match compiled.request_timeout {
+        Some(dur) => match tokio::time::timeout(dur, wait_outcome).await {
+            Ok(r) => r,
+            Err(_) => {
+                {
+                    let mut s = inst.slot.borrow_mut();
+                    s.closed = true;
+                    s.res = None;
+                }
+                if let Some(handle) = inst.task.take() {
+                    handle.abort();
+                    let _ = handle.await;
+                }
+                write_p3_error(out, 504, b"Gateway Timeout");
+                return P3ExecResult::Buffered(504, false);
+            }
+        },
+        None => wait_outcome.await,
+    };
     inst.uses += 1;
     let reusable = inst.uses < compiled.max_reuse_count;
 

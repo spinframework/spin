@@ -18,9 +18,15 @@ pub enum DatabaseLocation {
     Path(PathBuf),
 }
 
+const MAX_IDLE_READERS: usize = 32;
+
+type SharedConn = Arc<Mutex<Connection>>;
+type ReaderPool = Arc<Mutex<Vec<SharedConn>>>;
+
 pub struct KeyValueSqlite {
     location: DatabaseLocation,
-    connection: OnceLock<Arc<Mutex<Connection>>>,
+    connection: OnceLock<SharedConn>,
+    readers: ReaderPool,
 }
 
 impl KeyValueSqlite {
@@ -33,6 +39,7 @@ impl KeyValueSqlite {
         Self {
             location,
             connection: OnceLock::new(),
+            readers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -42,6 +49,16 @@ impl KeyValueSqlite {
             DatabaseLocation::Path(path) => Connection::open(path),
         }
         .map_err(log_error)?;
+
+        if matches!(self.location, DatabaseLocation::Path(_)) {
+            let _ = connection.busy_timeout(std::time::Duration::from_secs(5));
+            let _ = connection.execute_batch(
+                "PRAGMA journal_mode = WAL;\
+                 PRAGMA synchronous = NORMAL;\
+                 PRAGMA temp_store = MEMORY;\
+                 PRAGMA mmap_size = 268435456;",
+            );
+        }
 
         connection
             .execute(
@@ -63,22 +80,68 @@ impl KeyValueSqlite {
     }
 }
 
+fn open_reader_connection(path: &std::path::Path) -> Result<Arc<Mutex<Connection>>, Error> {
+    let connection = Connection::open(path).map_err(log_error)?;
+    let _ = connection.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = connection.execute_batch(
+        "PRAGMA query_only = ON;\
+         PRAGMA temp_store = MEMORY;\
+         PRAGMA mmap_size = 268435456;",
+    );
+    rusqlite::vtab::array::load_module(&connection).map_err(log_error)?;
+    Ok(Arc::new(Mutex::new(connection)))
+}
+
+struct PooledReader {
+    conn: Option<SharedConn>,
+    pool: Option<ReaderPool>,
+}
+
+impl PooledReader {
+    fn conn(&self) -> &SharedConn {
+        self.conn.as_ref().expect("reader conn present")
+    }
+}
+
+impl Drop for PooledReader {
+    fn drop(&mut self) {
+        if let (Some(conn), Some(pool)) = (self.conn.take(), self.pool.take())
+            && let Ok(mut idle) = pool.lock()
+            && idle.len() < MAX_IDLE_READERS
+        {
+            idle.push(conn);
+        }
+    }
+}
+
 #[async_trait]
 impl StoreManager for KeyValueSqlite {
     async fn get(&self, name: &str) -> Result<Arc<dyn Store>, Error> {
-        let connection = task::block_in_place(|| {
-            if let Some(c) = self.connection.get() {
-                return Ok(c);
-            }
-            // Only create the connection if we failed to get it.
-            // We might do duplicate work here if there's a race, but that's fine.
-            let new = self.create_connection()?;
-            Ok(self.connection.get_or_init(|| new))
-        })?;
+        let connection = if let Some(c) = self.connection.get() {
+            c.clone()
+        } else {
+            // Initialize schema & WAL once on a blocking thread so this is safe on
+            // both multi-threaded and current_thread Tokio runtimes.
+            let location = self.location.clone();
+            let created = task::spawn_blocking(move || {
+                let tmp = KeyValueSqlite::new(location);
+                tmp.create_connection()
+            })
+            .await
+            .map_err(log_error)??;
+            self.connection.get_or_init(|| created).clone()
+        };
+
+        let reader_path = match &self.location {
+            DatabaseLocation::Path(p) => Some(p.clone()),
+            DatabaseLocation::InMemory => None,
+        };
 
         Ok(Arc::new(SqliteStore {
             name: name.to_owned(),
-            connection: connection.clone(),
+            connection,
+            reader_path,
+            readers: self.readers.clone(),
         }))
     }
 
@@ -96,24 +159,54 @@ impl StoreManager for KeyValueSqlite {
 
 struct SqliteStore {
     name: String,
-    connection: Arc<Mutex<Connection>>,
+    connection: SharedConn,
+    reader_path: Option<PathBuf>,
+    readers: ReaderPool,
+}
+
+impl SqliteStore {
+    fn checkout_reader(&self) -> Result<PooledReader, Error> {
+        let Some(path) = &self.reader_path else {
+            return Ok(PooledReader {
+                conn: Some(self.connection.clone()),
+                pool: None,
+            });
+        };
+        if let Some(conn) = self.readers.lock().ok().and_then(|mut v| v.pop()) {
+            return Ok(PooledReader {
+                conn: Some(conn),
+                pool: Some(self.readers.clone()),
+            });
+        }
+        let conn = open_reader_connection(path)?;
+        Ok(PooledReader {
+            conn: Some(conn),
+            pool: Some(self.readers.clone()),
+        })
+    }
 }
 
 #[async_trait]
 impl Store for SqliteStore {
     async fn get(&self, key: &str, max_result_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
-        let value = task::block_in_place(|| {
-            self.connection
+        let reader = self.checkout_reader()?;
+        let name = self.name.clone();
+        let key = key.to_owned();
+        let value = task::spawn_blocking(move || {
+            reader
+                .conn()
                 .lock()
                 .unwrap()
                 .prepare_cached("SELECT value FROM spin_key_value WHERE store=$1 AND key=$2")
                 .map_err(log_error)?
-                .query_map([&self.name, key], |row| row.get::<_, Vec<u8>>(0))
+                .query_map([&name, &key], |row| row.get::<_, Vec<u8>>(0))
                 .map_err(log_error)?
                 .next()
                 .transpose()
                 .map_err(log_error)
-        })?;
+        })
+        .await
+        .map_err(log_error)??;
 
         // Currently there's no way to stream single row using the `rusqlite`
         // crate without buffering, so the damage (in terms of host memory
@@ -130,8 +223,12 @@ impl Store for SqliteStore {
     }
 
     async fn set(&self, key: &str, value: &[u8]) -> Result<(), Error> {
-        task::block_in_place(|| {
-            self.connection
+        let connection = self.connection.clone();
+        let name = self.name.clone();
+        let key = key.to_owned();
+        let value = value.to_vec();
+        task::spawn_blocking(move || {
+            connection
                 .lock()
                 .unwrap()
                 .prepare_cached(
@@ -139,46 +236,62 @@ impl Store for SqliteStore {
                      ON CONFLICT(store, key) DO UPDATE SET value=$3",
                 )
                 .map_err(log_error)?
-                .execute(rusqlite::params![&self.name, key, value])
+                .execute(rusqlite::params![&name, &key, &value])
                 .map_err(log_error)
                 .map(drop)
         })
+        .await
+        .map_err(log_error)?
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {
-        task::block_in_place(|| {
-            self.connection
+        let connection = self.connection.clone();
+        let name = self.name.clone();
+        let key = key.to_owned();
+        task::spawn_blocking(move || {
+            connection
                 .lock()
                 .unwrap()
                 .prepare_cached("DELETE FROM spin_key_value WHERE store=$1 AND key=$2")
                 .map_err(log_error)?
-                .execute([&self.name, key])
+                .execute([&name, &key])
                 .map_err(log_error)
                 .map(drop)
         })
+        .await
+        .map_err(log_error)?
     }
 
     async fn exists(&self, key: &str) -> Result<bool, Error> {
-        task::block_in_place(|| {
-            self.connection
+        let reader = self.checkout_reader()?;
+        let name = self.name.clone();
+        let key = key.to_owned();
+        task::spawn_blocking(move || {
+            reader
+                .conn()
                 .lock()
                 .unwrap()
                 .prepare_cached("SELECT 1 FROM spin_key_value WHERE store=$1 AND key=$2 LIMIT 1")
                 .map_err(log_error)?
-                .exists([&self.name, key])
+                .exists([&name, &key])
                 .map_err(log_error)
         })
+        .await
+        .map_err(log_error)?
     }
 
     async fn get_keys(&self, max_result_bytes: usize) -> Result<Vec<String>, Error> {
-        task::block_in_place(|| {
+        let reader = self.checkout_reader()?;
+        let name = self.name.clone();
+        task::spawn_blocking(move || {
             let mut byte_count = std::mem::size_of::<Vec<String>>();
-            self.connection
+            reader
+                .conn()
                 .lock()
                 .unwrap()
                 .prepare_cached("SELECT key FROM spin_key_value WHERE store=$1")
                 .map_err(log_error)?
-                .query_map([&self.name], |row| row.get::<_, String>(0))
+                .query_map([&name], |row| row.get::<_, String>(0))
                 .map_err(log_error)?
                 .map(|r| match r {
                     Ok(r) => {
@@ -195,6 +308,8 @@ impl Store for SqliteStore {
                 })
                 .collect()
         })
+        .await
+        .map_err(log_error)?
     }
 
     async fn get_keys_async(
@@ -247,17 +362,20 @@ impl Store for SqliteStore {
         keys: Vec<String>,
         max_result_bytes: usize,
     ) -> Result<Vec<(String, Option<Vec<u8>>)>, Error> {
-        task::block_in_place(|| {
+        let reader = self.checkout_reader()?;
+        let name = self.name.clone();
+        task::spawn_blocking(move || {
             let sql_value_keys: Vec<rusqlite::types::Value> =
                 keys.into_iter().map(rusqlite::types::Value::from).collect();
             let ptr = Rc::new(sql_value_keys);
             let mut byte_count = std::mem::size_of::<Vec<String>>();
-            let row_iter: Vec<Result<(String, Option<Vec<u8>>), Error>> = self.connection
+            let row_iter: Vec<Result<(String, Option<Vec<u8>>), Error>> = reader
+                .conn()
                 .lock()
                 .unwrap()
                 .prepare_cached("SELECT key, value FROM spin_key_value WHERE store=:name AND key IN rarray(:keys)")
                 .map_err(log_error)?
-                .query_map(named_params! {":name": &self.name, ":keys": ptr}, |row| {
+                .query_map(named_params! {":name": &name, ":keys": ptr}, |row| {
                     <(String, Option<Vec<u8>>)>::try_from(row)
                 })
                 .map_err(log_error)?
@@ -283,11 +401,15 @@ impl Store for SqliteStore {
             }
             Ok(keys_and_values)
         })
+        .await
+        .map_err(log_error)?
     }
 
     async fn set_many(&self, key_values: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
-        task::block_in_place(|| {
-            let mut binding = self.connection.lock().unwrap();
+        let connection = self.connection.clone();
+        let name = self.name.clone();
+        task::spawn_blocking(move || {
+            let mut binding = connection.lock().unwrap();
             let tx = binding.transaction().map_err(log_error)?;
             for kv in key_values {
                 tx.prepare_cached(
@@ -295,44 +417,52 @@ impl Store for SqliteStore {
                      ON CONFLICT(store, key) DO UPDATE SET value=$3",
                 )
                 .map_err(log_error)?
-                .execute(rusqlite::params![&self.name, kv.0, kv.1])
+                .execute(rusqlite::params![&name, kv.0, kv.1])
                 .map_err(log_error)
                 .map(drop)?;
             }
             tx.commit().map_err(log_error)
         })
+        .await
+        .map_err(log_error)?
     }
 
     async fn delete_many(&self, keys: Vec<String>) -> Result<(), Error> {
-        task::block_in_place(|| {
+        let connection = self.connection.clone();
+        let name = self.name.clone();
+        task::spawn_blocking(move || {
             let sql_value_keys: Vec<rusqlite::types::Value> =
                 keys.into_iter().map(rusqlite::types::Value::from).collect();
             let ptr = Rc::new(sql_value_keys);
-            self.connection
+            connection
                 .lock()
                 .unwrap()
                 .prepare_cached(
                     "DELETE FROM spin_key_value WHERE store=:name AND key IN rarray(:keys)",
                 )
                 .map_err(log_error)?
-                .execute(named_params! {":name": &self.name, ":keys": ptr})
+                .execute(named_params! {":name": &name, ":keys": ptr})
                 .map_err(log_error)
                 .map(drop)
         })
+        .await
+        .map_err(log_error)?
     }
 
     // The assumption with increment is that if the value for the key does not exist, it will be
     // assumed to be zero. In the case that we are unable to unmarshal the value into an i64 an error will be returned.
     async fn increment(&self, key: String, delta: i64) -> Result<i64, Error> {
-        task::block_in_place(|| {
-            let mut binding = self.connection.lock().unwrap();
+        let connection = self.connection.clone();
+        let name = self.name.clone();
+        task::spawn_blocking(move || {
+            let mut binding = connection.lock().unwrap();
 
             let tx = binding.transaction().map_err(log_error)?;
 
             let value: Option<Vec<u8>> = tx
                 .prepare_cached("SELECT value FROM spin_key_value WHERE store=$1 AND key=$2")
                 .map_err(log_error)?
-                .query_map([&self.name, &key], |row| row.get(0))
+                .query_map([&name, &key], |row| row.get(0))
                 .map_err(log_error)?
                 .next()
                 .transpose()
@@ -354,13 +484,15 @@ impl Store for SqliteStore {
                      ON CONFLICT(store, key) DO UPDATE SET value=$3",
             )
             .map_err(log_error)?
-            .execute(rusqlite::params![&self.name, key, new_value.to_le_bytes()])
+            .execute(rusqlite::params![&name, key, new_value.to_le_bytes()])
             .map_err(log_error)
             .map(drop)?;
 
             tx.commit().map_err(log_error)?;
             Ok(new_value)
         })
+        .await
+        .map_err(log_error)?
     }
 
     async fn new_compare_and_swap(
@@ -389,49 +521,56 @@ struct CompareAndSwap {
 #[async_trait]
 impl Cas for CompareAndSwap {
     async fn current(&self, max_result_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
-        task::block_in_place(|| {
-            let value: Option<Vec<u8>> = self
-                .connection
+        let connection = self.connection.clone();
+        let name = self.name.clone();
+        let key = self.key.clone();
+        let value = task::spawn_blocking(move || {
+            connection
                 .lock()
                 .unwrap()
                 .prepare_cached("SELECT value FROM spin_key_value WHERE store=$1 AND key=$2")
                 .map_err(log_error)?
-                .query_map([&self.name, &self.key], |row| row.get(0))
+                .query_map([&name, &key], |row| row.get(0))
                 .map_err(log_error)?
                 .next()
                 .transpose()
-                .map_err(log_error)?;
-
-            self.value.lock().unwrap().clone_from(&value);
-
-            // Currently there's no way to stream single row using the `rusqlite`
-            // crate without buffering, so the damage (in terms of host memory
-            // usage) is already done, but we can still enforce the limit:
-            if std::mem::size_of::<Option<Vec<u8>>>() + value.as_ref().map(|v| v.len()).unwrap_or(0)
-                > max_result_bytes
-            {
-                Err(Error::Other(format!(
-                    "query result exceeds limit of {max_result_bytes} bytes"
-                )))
-            } else {
-                Ok(value)
-            }
+                .map_err(log_error)
         })
+        .await
+        .map_err(log_error)??;
+
+        self.value.lock().unwrap().clone_from(&value);
+
+        // Currently there's no way to stream single row using the `rusqlite`
+        // crate without buffering, so the damage (in terms of host memory
+        // usage) is already done, but we can still enforce the limit:
+        if std::mem::size_of::<Option<Vec<u8>>>() + value.as_ref().map(|v| v.len()).unwrap_or(0)
+            > max_result_bytes
+        {
+            Err(Error::Other(format!(
+                "query result exceeds limit of {max_result_bytes} bytes"
+            )))
+        } else {
+            Ok(value)
+        }
     }
 
     async fn swap(&self, value: Vec<u8>) -> Result<(), SwapError> {
-        task::block_in_place(|| {
-            let old_value = self.value.lock().unwrap();
-            let mut conn = self.connection.lock().unwrap();
-            let rows_changed = match old_value.clone() {
+        let old_value = self.value.lock().unwrap().clone();
+        let connection = self.connection.clone();
+        let name = self.name.clone();
+        let key = self.key.clone();
+        task::spawn_blocking(move || {
+            let mut conn = connection.lock().unwrap();
+            let rows_changed = match old_value {
                 Some(old_val) => {
                     conn
                         .prepare_cached(
                              "UPDATE spin_key_value SET value=:new_value WHERE store=:name and key=:key and value=:old_value")
                         .map_err(log_cas_error)?
                         .execute(named_params! {
-                            ":name": &self.name,
-                            ":key": self.key,
+                            ":name": &name,
+                            ":key": &key,
                             ":old_value": old_val,
                             ":new_value": value,
                         })
@@ -445,7 +584,7 @@ impl Cas for CompareAndSwap {
                      ON CONFLICT(store, key) DO UPDATE SET value=$3",
                         )
                         .map_err(log_cas_error)?
-                        .execute(rusqlite::params![&self.name, self.key, value])
+                        .execute(rusqlite::params![&name, &key, value])
                         .map_err(log_cas_error)?;
                     tx.commit().map_err(log_cas_error)?;
                     rows
@@ -459,6 +598,8 @@ impl Cas for CompareAndSwap {
                 Err(SwapError::CasFailed("failed to update 1 row".to_owned()))
             }
         })
+        .await
+        .map_err(log_cas_error)?
     }
 
     async fn bucket_rep(&self) -> u32 {
@@ -678,5 +819,33 @@ mod test {
             .await;
         assert!(res.is_ok(), "failed with {:?}", res.err());
         res.unwrap()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn current_thread_runtime_and_file_backed_wal_readers() -> Result<()> {
+        let db_path = std::env::temp_dir().join(format!(
+            "spin-kv-test-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = KeyValueSqlite::new(DatabaseLocation::Path(db_path.clone()));
+        let store = manager.get("default").await?;
+        store.set("hello", b"world").await?;
+        assert_eq!(
+            store.get("hello", usize::MAX).await?,
+            Some(b"world".to_vec())
+        );
+        assert!(store.exists("hello").await?);
+        assert_eq!(store.increment("cnt".to_owned(), 5).await?, 5);
+        let many = store.get_many(vec!["hello".to_owned()], usize::MAX).await?;
+        assert_eq!(many, vec![("hello".to_owned(), Some(b"world".to_vec()))]);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+        Ok(())
     }
 }

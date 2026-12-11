@@ -1,0 +1,13 @@
+spin_manifest_version = 2
+
+[application]
+name = "feat-mysql-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/mysql"
+component = "feat-mysql"
+
+[component.feat-mysql]
+source = "../../components/target/wasm32-wasip2/release/feat_mysql.wasm"
+allowed_outbound_hosts = ["mysql://127.0.0.1:53306"]

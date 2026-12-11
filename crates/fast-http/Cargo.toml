@@ -21,7 +21,9 @@ reqwest = { workspace = true }
 ring = "0.17"
 sha2 = { workspace = true }
 socket2 = { version = "0.5", features = ["all"] }
+spin-factor-key-value = { path = "../factor-key-value" }
 spin-factor-sqlite = { path = "../factor-sqlite" }
+spin-factor-variables = { path = "../factor-variables" }
 spin-http-routes = { path = "../routes" }
 spin-world = { path = "../world" }
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync", "macros", "signal"] }

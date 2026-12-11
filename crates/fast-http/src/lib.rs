@@ -27,13 +27,16 @@ use spin_http_routes::{Router, TriggerLookupKey};
 use tokio_rustls::TlsAcceptor;
 
 pub use extract::{
-    AnalyzedModule, FastAbi, analyze_wasm, is_eligible_wasip3_component,
-    is_eligible_wasip3_component_with_sqlite,
+    AnalyzedModule, FastAbi, FastFactorFlags, analyze_wasm, is_eligible_wasip3_component,
+    is_eligible_wasip3_component_with_factors, is_eligible_wasip3_component_with_sqlite,
 };
 pub use http1::{CompiledEntry, PreformattedStaticResponse, SharedApp, run_workers};
 pub use imports::SpinRouteMeta;
 pub use pool::{CompiledComponent, ComponentPoolConfig};
-pub use wasip3::{WasiP3Compiled, compile_wasip3, compile_wasip3_with_sqlite};
+pub use wasip3::{
+    FastFactorStates, WasiP3Compiled, compile_wasip3, compile_wasip3_with_factors,
+    compile_wasip3_with_sqlite,
+};
 
 /// Specification of one HTTP component for the fast engine.
 pub struct FastComponentSpec {
@@ -55,7 +58,11 @@ pub struct FastHttpServerConfig {
     pub tls_acceptor: Option<TlsAcceptor>,
     pub max_reuse_count: Option<usize>,
     pub request_timeout: Option<Duration>,
+    /// WASIp3-only per-request timeout (honors `--request-timeout` without affecting WASIp2/core).
+    pub wasip3_request_timeout: Option<Duration>,
     pub sqlite_app_state: Option<spin_factor_sqlite::AppState>,
+    pub variables_app_state: Option<spin_factor_variables::AppState>,
+    pub key_value_app_state: Option<spin_factor_key_value::AppState>,
 }
 
 /// A compiled, ready-to-serve fast HTTP server.
@@ -90,6 +97,11 @@ impl FastHttpServer {
                 pool_cfg.max_reuse_count = reuse;
             }
 
+            let factor_flags = FastFactorFlags {
+                sqlite: cfg.sqlite_app_state.is_some(),
+                variables: cfg.variables_app_state.is_some(),
+                key_value: cfg.key_value_app_state.is_some(),
+            };
             if let Some(analyzed) = analyze_wasm(&spec.wasm_bytes)? {
                 tracing::info!(
                     component = %spec.id,
@@ -99,20 +111,31 @@ impl FastHttpServer {
                 );
                 let compiled = CompiledComponent::compile(&analyzed, pool_cfg)?;
                 compiled_map.insert(spec.id, CompiledEntry::Core(compiled));
-            } else if is_eligible_wasip3_component_with_sqlite(
-                &spec.wasm_bytes,
-                cfg.sqlite_app_state.is_some(),
-            )? {
+            } else if is_eligible_wasip3_component_with_factors(&spec.wasm_bytes, factor_flags)? {
                 tracing::info!(
                     component = %spec.id,
                     abi = "WasiP3",
-                    sqlite = cfg.sqlite_app_state.is_some(),
+                    sqlite = factor_flags.sqlite,
+                    variables = factor_flags.variables,
+                    key_value = factor_flags.key_value,
                     "spin-fast-http: component eligible for blazingly-fast WASIp3 engine"
                 );
-                let compiled = compile_wasip3_with_sqlite(
+                let mut p3_pool_cfg = pool_cfg;
+                p3_pool_cfg.request_timeout =
+                    match (cfg.request_timeout, cfg.wasip3_request_timeout) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                let compiled = compile_wasip3_with_factors(
                     &spec.wasm_bytes,
-                    pool_cfg,
-                    cfg.sqlite_app_state.clone(),
+                    p3_pool_cfg,
+                    FastFactorStates {
+                        sqlite: cfg.sqlite_app_state.clone(),
+                        variables: cfg.variables_app_state.clone(),
+                        key_value: cfg.key_value_app_state.clone(),
+                    },
                 )?;
                 compiled_map.insert(spec.id, CompiledEntry::WasiP3(compiled));
             } else {
