@@ -217,12 +217,6 @@ fn is_supported_import(module: &str, name: &str) -> bool {
                 | "[method]outgoing-request.set-authority"
                 | "[method]outgoing-request.headers"
                 | "[constructor]request-options"
-                | "[method]request-options.connect-timeout"
-                | "[method]request-options.set-connect-timeout"
-                | "[method]request-options.first-byte-timeout"
-                | "[method]request-options.set-first-byte-timeout"
-                | "[method]request-options.between-bytes-timeout"
-                | "[method]request-options.set-between-bytes-timeout"
                 | "[static]response-outparam.set"
                 | "[method]incoming-response.status"
                 | "[method]incoming-response.headers"
@@ -238,11 +232,11 @@ fn is_supported_import(module: &str, name: &str) -> bool {
                 | "[static]outgoing-body.finish"
                 | "[method]future-incoming-response.subscribe"
                 | "[method]future-incoming-response.get"
-                | "[method]future-trailers.subscribe"
-                | "[method]future-trailers.get"
                 | "http-error-code"
         ),
-        "wasi:http/outgoing-handler" => name == "handle",
+        // Outbound HTTP must go through Spin's FactorsExecutor so Spin's outbound
+        // host allowlist and async networking policy remain authoritative.
+        "wasi:http/outgoing-handler" => false,
         "wasi:io/streams" => matches!(
             name,
             "[resource-drop]input-stream"
