@@ -488,47 +488,80 @@ pub fn write_simple_error(out: &mut Vec<u8>, status: u16, msg: &[u8]) {
 }
 
 /// Validates `name: value\r\n` lines and copies them to `out`, stripping framing headers.
+#[inline]
 pub fn append_headers(block: &[u8], out: &mut Vec<u8>) -> Result<Option<u64>> {
     let mut declared = None;
     let mut rest = block;
     while !rest.is_empty() {
-        let end = rest
-            .windows(2)
-            .position(|pair| pair == b"\r\n")
+        let lf = memchr::memchr(b'\n', rest)
             .ok_or_else(|| wasmtime::format_err!("unterminated header"))?;
+        if lf == 0 || rest[lf - 1] != b'\r' {
+            return Err(wasmtime::format_err!("unterminated header"));
+        }
+        let end = lf - 1;
         let line = &rest[..end];
-        rest = &rest[end + 2..];
-        let colon = line
-            .iter()
-            .position(|byte| *byte == b':')
+        let full_line = &rest[..lf + 1];
+        rest = &rest[lf + 1..];
+        let colon = memchr::memchr(b':', line)
             .ok_or_else(|| wasmtime::format_err!("header without a name"))?;
         let (name, value) = (&line[..colon], line[colon + 1..].trim_ascii_start());
         if name.is_empty() || !name.iter().all(|byte| is_token(*byte)) {
             return Err(wasmtime::format_err!("invalid header name"));
         }
-        if value
-            .iter()
-            .any(|byte| matches!(byte, b'\r' | b'\n' | b'\0'))
-        {
+        if memchr::memchr3(b'\r', b'\n', b'\0', value).is_some() {
             return Err(wasmtime::format_err!("invalid header value"));
         }
-        if name.eq_ignore_ascii_case(b"content-length") {
+        let first = name[0] | 0x20;
+        if first == b'c' && name.eq_ignore_ascii_case(b"content-length") {
             declared = std::str::from_utf8(value)
                 .ok()
                 .and_then(|v| v.trim().parse().ok());
             continue;
         }
-        if name.eq_ignore_ascii_case(b"transfer-encoding") {
+        if first == b't' && name.eq_ignore_ascii_case(b"transfer-encoding") {
             continue;
         }
-        out.extend_from_slice(name);
-        out.extend_from_slice(b": ");
-        out.extend_from_slice(value);
-        out.extend_from_slice(b"\r\n");
+        if line.get(colon + 1) == Some(&b' ') {
+            out.extend_from_slice(full_line);
+        } else {
+            out.extend_from_slice(name);
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(value);
+            out.extend_from_slice(b"\r\n");
+        }
     }
     Ok(declared)
 }
 
+const TOKEN_TABLE: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let c = b as u8;
+        t[b] = c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            );
+        b += 1;
+    }
+    t
+};
+
+#[inline]
 fn is_token(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+    TOKEN_TABLE[byte as usize]
 }

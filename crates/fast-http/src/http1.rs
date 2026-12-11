@@ -157,6 +157,8 @@ pub fn run_workers_with_first(
             .spawn(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
+                    .event_interval(31)
+                    .max_io_events_per_tick(256)
                     .build()
                     .expect("failed to build worker Tokio runtime");
                 let local = tokio::task::LocalSet::new();
@@ -357,32 +359,25 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
                     if rbuf.capacity() - rbuf.len() < 4096 {
                         rbuf.reserve(8192);
                     }
-                    match stream.try_read_buf(&mut rbuf) {
-                        Ok(0) => return,
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            let now_s = state.coarse_secs.get();
-                            if now_s.wrapping_sub(last_timer_reset) >= 5 {
-                                let timeout = if rbuf.is_empty() {
-                                    IDLE_TIMEOUT
-                                } else {
-                                    READ_TIMEOUT
-                                };
-                                idle_sleep
-                                    .as_mut()
-                                    .reset(tokio::time::Instant::now() + timeout);
-                                last_timer_reset = now_s;
-                            }
-                            tokio::select! {
-                                biased;
-                                res = stream.read_buf(&mut rbuf) => match res {
-                                    Ok(0) | Err(_) => return,
-                                    Ok(_) => {}
-                                },
-                                _ = &mut idle_sleep => return,
-                            }
-                        }
-                        Err(_) => return,
+                    let now_s = state.coarse_secs.get();
+                    if now_s.wrapping_sub(last_timer_reset) >= 5 {
+                        let timeout = if rbuf.is_empty() {
+                            IDLE_TIMEOUT
+                        } else {
+                            READ_TIMEOUT
+                        };
+                        idle_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + timeout);
+                        last_timer_reset = now_s;
+                    }
+                    tokio::select! {
+                        biased;
+                        res = stream.read_buf(&mut rbuf) => match res {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        },
+                        _ = &mut idle_sleep => return,
                     }
                 }
                 Err(code) => {
