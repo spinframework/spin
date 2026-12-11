@@ -410,7 +410,16 @@ pub fn compile_or_load_cached(
 
 /// Checks whether a Wasm component exports `wasi:http/handler@0.3.*` and only imports standard
 /// WASI interfaces supported by `wasmtime-wasi` + `wasmtime-wasi-http` p3 (no Spin factors).
+/// Returns `true` if `wasm` is a WASI Preview 3 HTTP component (`wasi:http/handler@0.3.*`)
+/// whose imports are all provided by `spin-fast-http`'s WASIp3 engine (WASI P2/P3 + optional
+/// Spin SQLite when `allow_sqlite` is `true`).
 pub fn is_eligible_wasip3_component(wasm: &[u8]) -> Result<bool> {
+    is_eligible_wasip3_component_with_sqlite(wasm, false)
+}
+
+/// Same as [`is_eligible_wasip3_component`], optionally permitting Spin SQLite imports
+/// (`fermyon:spin/sqlite@1.0.0`, `fermyon:spin/sqlite@2.0.0`, `spin:sqlite/sqlite@3.*`).
+pub fn is_eligible_wasip3_component_with_sqlite(wasm: &[u8], allow_sqlite: bool) -> Result<bool> {
     if !wasm.starts_with(b"\0asm\x0d\0") {
         return Ok(false);
     }
@@ -435,7 +444,7 @@ pub fn is_eligible_wasip3_component(wasm: &[u8]) -> Result<bool> {
                 for imp in reader {
                     let imp = imp?;
                     let name = imp.name.name;
-                    if !is_supported_wasip3_component_import(name) {
+                    if !is_supported_wasip3_component_import(name, allow_sqlite) {
                         tracing::debug!(
                             import = name,
                             "spin-fast-http: unsupported WASIp3 component import, falling back"
@@ -458,14 +467,21 @@ pub fn is_eligible_wasip3_component(wasm: &[u8]) -> Result<bool> {
     Ok(has_p3_handler_export)
 }
 
-fn is_supported_wasip3_component_import(name: &str) -> bool {
+fn is_supported_wasip3_component_import(name: &str, allow_sqlite: bool) -> bool {
     // Allow standard WASI Preview 2 and Preview 3 interfaces provided by
     // `wasmtime_wasi::{p2, p3}` and `wasmtime_wasi_http::p3`.
-    // Reject any Spin factor (`fermyon:spin/*`, `spin:*`) or outbound HTTP client
-    // (`wasi:http/client@0.3.*`, `wasi:http/outgoing-handler@0.2.*`) so Spin's
-    // `OutboundHttpFactor` host allowlist stays enforced on stock Spin.
+    // Reject outbound HTTP client (`wasi:http/client@0.3.*`,
+    // `wasi:http/outgoing-handler@0.2.*`) so Spin's `OutboundHttpFactor`
+    // host allowlist stays enforced on stock Spin.
     if name.starts_with("wasi:http/client@") || name.starts_with("wasi:http/outgoing-handler@") {
         return false;
+    }
+    if allow_sqlite
+        && (name == "fermyon:spin/sqlite"
+            || name == "fermyon:spin/sqlite@2.0.0"
+            || name.starts_with("spin:sqlite/sqlite@3."))
+    {
+        return true;
     }
     name.starts_with("wasi:cli/")
         || name.starts_with("wasi:clocks/")
@@ -511,6 +527,26 @@ mod tests {
         assert!(is_supported_import(
             "wasi:http/types@0.2.12",
             "[method]incoming-request.method"
+        ));
+    }
+
+    #[test]
+    fn wasip3_sqlite_import_gating() {
+        assert!(!is_supported_wasip3_component_import(
+            "spin:sqlite/sqlite@3.1.0",
+            false
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "spin:sqlite/sqlite@3.1.0",
+            true
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "fermyon:spin/sqlite@2.0.0",
+            true
+        ));
+        assert!(!is_supported_wasip3_component_import(
+            "wasi:http/client@0.3.0",
+            true
         ));
     }
 }

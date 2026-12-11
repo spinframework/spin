@@ -35,10 +35,14 @@ pub struct P3Host {
     table: ResourceTable,
     wasi: WasiCtx,
     http: WasiHttpCtx,
+    sqlite: Option<spin_factor_sqlite::InstanceState>,
 }
 
 impl P3Host {
-    fn new(env: &[(String, String)]) -> Self {
+    fn new(
+        env: &[(String, String)],
+        sqlite: Option<(&spin_factor_sqlite::AppState, &str)>,
+    ) -> Self {
         let mut builder = WasiCtxBuilder::new();
         for (k, v) in env {
             builder.env(k, v);
@@ -47,6 +51,7 @@ impl P3Host {
             table: ResourceTable::new(),
             wasi: builder.build(),
             http: WasiHttpCtx::new(),
+            sqlite: sqlite.map(|(state, comp_id)| state.build_instance_state(comp_id)),
         }
     }
 }
@@ -73,7 +78,9 @@ impl WasiHttpView for P3Host {
 pub struct WasiP3Compiled {
     pub engine: Engine,
     pub pre: ServicePre<P3Host>,
+    pub component_id: Arc<str>,
     pub env: Arc<Vec<(String, String)>>,
+    pub sqlite_app_state: Option<spin_factor_sqlite::AppState>,
     pub max_reuse_count: usize,
     pub pool_capacity: usize,
 }
@@ -182,7 +189,11 @@ impl P3WorkerPool {
     }
 
     pub async fn instantiate_from(compiled: &WasiP3Compiled) -> Result<P3Instance> {
-        let mut store = Store::new(&compiled.engine, P3Host::new(&compiled.env));
+        let sqlite = compiled
+            .sqlite_app_state
+            .as_ref()
+            .map(|s| (s, compiled.component_id.as_ref()));
+        let mut store = Store::new(&compiled.engine, P3Host::new(&compiled.env, sqlite));
         let service = compiled
             .pre
             .instantiate_async(&mut store)
@@ -377,6 +388,14 @@ async fn handle_one_p3(
 }
 
 pub fn compile_wasip3(wasm_bytes: &[u8], cfg: ComponentPoolConfig) -> Result<Arc<WasiP3Compiled>> {
+    compile_wasip3_with_sqlite(wasm_bytes, cfg, None)
+}
+
+pub fn compile_wasip3_with_sqlite(
+    wasm_bytes: &[u8],
+    cfg: ComponentPoolConfig,
+    sqlite_app_state: Option<spin_factor_sqlite::AppState>,
+) -> Result<Arc<WasiP3Compiled>> {
     let mut wcfg = Config::new();
     wcfg.cranelift_opt_level(OptLevel::Speed);
     wcfg.wasm_component_model(true);
@@ -413,6 +432,26 @@ pub fn compile_wasip3(wasm_bytes: &[u8], cfg: ComponentPoolConfig) -> Result<Arc
     wasmtime_wasi_http::p3::add_to_linker(&mut linker)
         .map_err(|e| anyhow!("wasip3 linker http p3: {e:?}"))?;
 
+    if sqlite_app_state.is_some() {
+        spin_world::v1::sqlite::add_to_linker::<P3Host, spin_factor_sqlite::SqliteFactorData>(
+            &mut linker,
+            |host| host.sqlite.as_mut().expect("sqlite state initialized"),
+        )
+        .map_err(|e| anyhow!("wasip3 linker sqlite v1: {e:?}"))?;
+        spin_world::v2::sqlite::add_to_linker::<P3Host, spin_factor_sqlite::SqliteFactorData>(
+            &mut linker,
+            |host| host.sqlite.as_mut().expect("sqlite state initialized"),
+        )
+        .map_err(|e| anyhow!("wasip3 linker sqlite v2: {e:?}"))?;
+        spin_world::spin::sqlite3_1_0::sqlite::add_to_linker::<
+            P3Host,
+            spin_factor_sqlite::SqliteFactorData,
+        >(&mut linker, |host| {
+            host.sqlite.as_mut().expect("sqlite state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker sqlite v3: {e:?}"))?;
+    }
+
     let instance_pre = linker
         .instantiate_pre(&component)
         .map_err(|e| anyhow!("wasip3 instantiate_pre: {e:?}"))?;
@@ -422,7 +461,9 @@ pub fn compile_wasip3(wasm_bytes: &[u8], cfg: ComponentPoolConfig) -> Result<Arc
     Ok(Arc::new(WasiP3Compiled {
         engine,
         pre,
+        component_id: Arc::from(cfg.id),
         env: Arc::new(cfg.env),
+        sqlite_app_state,
         max_reuse_count: cfg.max_reuse_count,
         pool_capacity: cfg.pool_capacity,
     }))

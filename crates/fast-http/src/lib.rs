@@ -26,11 +26,14 @@ use anyhow::Result;
 use spin_http_routes::{Router, TriggerLookupKey};
 use tokio_rustls::TlsAcceptor;
 
-pub use extract::{AnalyzedModule, FastAbi, analyze_wasm, is_eligible_wasip3_component};
+pub use extract::{
+    AnalyzedModule, FastAbi, analyze_wasm, is_eligible_wasip3_component,
+    is_eligible_wasip3_component_with_sqlite,
+};
 pub use http1::{CompiledEntry, PreformattedStaticResponse, SharedApp, run_workers};
 pub use imports::SpinRouteMeta;
 pub use pool::{CompiledComponent, ComponentPoolConfig};
-pub use wasip3::{WasiP3Compiled, compile_wasip3};
+pub use wasip3::{WasiP3Compiled, compile_wasip3, compile_wasip3_with_sqlite};
 
 /// Specification of one HTTP component for the fast engine.
 pub struct FastComponentSpec {
@@ -52,6 +55,7 @@ pub struct FastHttpServerConfig {
     pub tls_acceptor: Option<TlsAcceptor>,
     pub max_reuse_count: Option<usize>,
     pub request_timeout: Option<Duration>,
+    pub sqlite_app_state: Option<spin_factor_sqlite::AppState>,
 }
 
 /// A compiled, ready-to-serve fast HTTP server.
@@ -95,13 +99,21 @@ impl FastHttpServer {
                 );
                 let compiled = CompiledComponent::compile(&analyzed, pool_cfg)?;
                 compiled_map.insert(spec.id, CompiledEntry::Core(compiled));
-            } else if is_eligible_wasip3_component(&spec.wasm_bytes)? {
+            } else if is_eligible_wasip3_component_with_sqlite(
+                &spec.wasm_bytes,
+                cfg.sqlite_app_state.is_some(),
+            )? {
                 tracing::info!(
                     component = %spec.id,
                     abi = "WasiP3",
+                    sqlite = cfg.sqlite_app_state.is_some(),
                     "spin-fast-http: component eligible for blazingly-fast WASIp3 engine"
                 );
-                let compiled = compile_wasip3(&spec.wasm_bytes, pool_cfg)?;
+                let compiled = compile_wasip3_with_sqlite(
+                    &spec.wasm_bytes,
+                    pool_cfg,
+                    cfg.sqlite_app_state.clone(),
+                )?;
                 compiled_map.insert(spec.id, CompiledEntry::WasiP3(compiled));
             } else {
                 tracing::debug!(

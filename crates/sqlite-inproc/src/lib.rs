@@ -1,6 +1,7 @@
 use std::{
     path::PathBuf,
     sync::OnceLock,
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
 };
 
@@ -43,11 +44,92 @@ impl InProcDatabaseLocation {
     }
 }
 
+/// Bounded pool of idle file-backed [`rusqlite::Connection`] handles.
+///
+/// Reusing clean autocommit connections avoids reopening the SQLite file and
+/// reparsing `sqlite_master` on every request while keeping `prepare_cached`
+/// statements warm. Connections that executed session-mutating statements
+/// (`ATTACH`, `PRAGMA`, `TEMP`/`TEMPORARY`, `execute_batch`) or are left inside
+/// an open transaction (`!is_autocommit()`) are dropped instead of returned.
+pub struct InProcConnectionPool {
+    idle: Mutex<Vec<Arc<Mutex<rusqlite::Connection>>>>,
+    max_idle: usize,
+}
+
+impl Default for InProcConnectionPool {
+    fn default() -> Self {
+        Self::new(32)
+    }
+}
+
+impl InProcConnectionPool {
+    pub fn new(max_idle: usize) -> Self {
+        Self {
+            idle: Mutex::new(Vec::with_capacity(max_idle.min(16))),
+            max_idle,
+        }
+    }
+
+    fn take(&self) -> Option<Arc<Mutex<rusqlite::Connection>>> {
+        self.idle.lock().ok()?.pop()
+    }
+
+    fn put(&self, conn: Arc<Mutex<rusqlite::Connection>>) {
+        if let Ok(mut idle) = self.idle.lock()
+            && idle.len() < self.max_idle
+        {
+            idle.push(conn);
+        }
+    }
+}
+
+/// Returns true if a SQL statement may mutate connection-scoped session state
+/// (temp tables, attached databases, or connection pragmas).
+fn query_mutates_session_state(query: &str) -> bool {
+    let bytes = query.as_bytes();
+    // Fast case-insensitive substring check without allocating a lowercase copy.
+    fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    }
+    contains_ascii_ci(bytes, b"pragma")
+        || contains_ascii_ci(bytes, b"attach")
+        || contains_ascii_ci(bytes, b"temp")
+}
+
 /// A connection to a sqlite database
 pub struct InProcConnection {
     location: InProcDatabaseLocation,
     allow_attach_file: bool,
     connection: OnceLock<Arc<Mutex<rusqlite::Connection>>>,
+    pool: Option<Arc<InProcConnectionPool>>,
+    dirty: AtomicBool,
+}
+
+impl Drop for InProcConnection {
+    fn drop(&mut self) {
+        let Some(pool) = self.pool.take() else {
+            return;
+        };
+        if self.dirty.load(Ordering::Relaxed)
+            || !matches!(self.location, InProcDatabaseLocation::Path(_))
+        {
+            return;
+        }
+        let Some(conn) = self.connection.take() else {
+            return;
+        };
+        // Only recycle if no other clone holds the Arc, no transaction is open,
+        // and no writes mutated connection-level counters (changes / last_insert_rowid).
+        let can_recycle = Arc::strong_count(&conn) == 1
+            && conn.lock().is_ok_and(|guard| {
+                guard.is_autocommit() && guard.changes() == 0 && guard.last_insert_rowid() == 0
+            });
+        if can_recycle {
+            pool.put(conn);
+        }
+    }
 }
 
 impl InProcConnection {
@@ -55,11 +137,27 @@ impl InProcConnection {
         location: InProcDatabaseLocation,
         allow_attach_file: bool,
     ) -> Result<Self, sqlite::Error> {
-        let connection = OnceLock::new();
         Ok(Self {
             location,
             allow_attach_file,
-            connection,
+            connection: OnceLock::new(),
+            pool: None,
+            dirty: AtomicBool::new(false),
+        })
+    }
+
+    pub fn new_pooled(
+        location: InProcDatabaseLocation,
+        allow_attach_file: bool,
+        pool: Arc<InProcConnectionPool>,
+    ) -> Result<Self, sqlite::Error> {
+        let use_pool = matches!(location, InProcDatabaseLocation::Path(_)) && !allow_attach_file;
+        Ok(Self {
+            location,
+            allow_attach_file,
+            connection: OnceLock::new(),
+            pool: use_pool.then_some(pool),
+            dirty: AtomicBool::new(false),
         })
     }
 
@@ -67,9 +165,11 @@ impl InProcConnection {
         if let Some(c) = self.connection.get() {
             return Ok(c.clone());
         }
-        // Only create the connection if we failed to get it.
-        // We might do duplicate work here if there's a race, but that's fine.
-        let new = self.create_connection()?;
+        // Try a warm pooled connection first before opening a new file descriptor.
+        let new = match self.pool.as_ref().and_then(|p| p.take()) {
+            Some(pooled) => pooled,
+            None => self.create_connection()?,
+        };
         Ok(self.connection.get_or_init(|| new)).cloned()
     }
 
@@ -79,6 +179,10 @@ impl InProcConnection {
             InProcDatabaseLocation::Path(path) => rusqlite::Connection::open(path),
         }
         .map_err(|e| sqlite::Error::Io(e.to_string()))?;
+
+        if matches!(self.location, InProcDatabaseLocation::Path(_)) {
+            let _ = connection.busy_timeout(std::time::Duration::from_secs(5));
+        }
 
         let allow_attach_file = self.allow_attach_file;
         connection
@@ -121,6 +225,9 @@ impl Connection for InProcConnection {
         parameters: Vec<sqlite::Value>,
         max_result_bytes: usize,
     ) -> Result<sqlite::QueryResult, sqlite::Error> {
+        if query_mutates_session_state(query) {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
         let connection = self.db_connection()?;
         let query = query.to_owned();
         // Tell the tokio runtime that we're going to block while making the query
@@ -138,11 +245,15 @@ impl Connection for InProcConnection {
         parameters: Vec<v3::Value>,
         max_result_bytes: usize,
     ) -> Result<QueryAsyncResult, v3::Error> {
+        if query_mutates_session_state(query) {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
         let connection = self.db_connection()?;
         execute_query_async(connection, query, parameters, max_result_bytes).await
     }
 
     async fn execute_batch(&self, statements: &str) -> anyhow::Result<()> {
+        self.dirty.store(true, Ordering::Relaxed);
         let connection = self.db_connection()?;
         let statements = statements.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -473,5 +584,63 @@ mod test {
         assert!(
             matches!(res.rows[0].values[3], sqlite::Value::Blob(ref b) if b == b"moar biscuits")
         );
+    }
+
+    #[tokio::test]
+    async fn pool_reuses_clean_connections_and_evicts_dirty_or_open_tx() {
+        let dir = std::env::temp_dir().join(format!("spin_pool_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("pool.db");
+        let loc = InProcDatabaseLocation::Path(db_path.clone());
+        let pool = Arc::new(InProcConnectionPool::new(4));
+
+        // Clean SELECT returns the connection to the pool on Drop.
+        {
+            let c = InProcConnection::new_pooled(loc.clone(), false, pool.clone()).unwrap();
+            let _ = c.query("SELECT 1", vec![], 1024).await.unwrap();
+        }
+        assert_eq!(pool.idle.lock().unwrap().len(), 1);
+
+        // Session-mutating PRAGMA marks the connection dirty so it is not returned.
+        {
+            let c = InProcConnection::new_pooled(loc.clone(), false, pool.clone()).unwrap();
+            let _ = c.query("PRAGMA user_version = 1", vec![], 1024).await;
+        }
+        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+
+        // Uncommitted transaction is not returned to the pool.
+        {
+            let c = InProcConnection::new_pooled(loc.clone(), false, pool.clone()).unwrap();
+            let _ = c.query("BEGIN", vec![], 1024).await.unwrap();
+        }
+        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+
+        // Connections that wrote rows are evicted so new connections never observe
+        // stale changes() / last_insert_rowid() counters.
+        {
+            let c = InProcConnection::new_pooled(loc.clone(), false, pool.clone()).unwrap();
+            let _ = c
+                .query(
+                    "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, v TEXT)",
+                    vec![],
+                    1024,
+                )
+                .await
+                .unwrap();
+            let _ = c
+                .query("INSERT INTO t (v) VALUES ('a')", vec![], 1024)
+                .await
+                .unwrap();
+            assert_eq!(c.changes().await.unwrap(), 1);
+            assert!(c.last_insert_rowid().await.unwrap() > 0);
+        }
+        assert_eq!(pool.idle.lock().unwrap().len(), 0);
+        {
+            let c = InProcConnection::new_pooled(loc.clone(), false, pool.clone()).unwrap();
+            assert_eq!(c.changes().await.unwrap(), 0);
+            assert_eq!(c.last_insert_rowid().await.unwrap(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

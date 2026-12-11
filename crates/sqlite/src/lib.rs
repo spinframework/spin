@@ -124,9 +124,11 @@ impl RuntimeConfigResolver {
             .default_database_dir
             .as_deref()
             .map(|p| p.join(DEFAULT_SQLITE_DB_FILENAME));
+        let pool = Arc::new(spin_sqlite_inproc::InProcConnectionPool::default());
         let factory = move || {
             let location = InProcDatabaseLocation::from_path(path.clone())?;
-            let connection = spin_sqlite_inproc::InProcConnection::new(location, false)?;
+            let connection =
+                spin_sqlite_inproc::InProcConnection::new_pooled(location, false, pool.clone())?;
             Ok(Arc::new(connection) as _)
         };
         Arc::new(factory)
@@ -159,10 +161,12 @@ impl InProcDatabase {
     ) -> anyhow::Result<impl ConnectionCreator + 'static> {
         let path = self.path.as_ref().map(|p| base_dir.join(p));
         let location = InProcDatabaseLocation::from_path(path)?;
+        let pool = Arc::new(spin_sqlite_inproc::InProcConnectionPool::default());
         let factory = move || {
-            let connection = spin_sqlite_inproc::InProcConnection::new(
+            let connection = spin_sqlite_inproc::InProcConnection::new_pooled(
                 location.clone(),
                 self.allow_attach_file,
+                pool.clone(),
             )?;
             Ok(Arc::new(connection) as _)
         };

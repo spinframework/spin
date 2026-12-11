@@ -1,0 +1,16 @@
+[package]
+name = "todo-ntex"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ntex = { version = "3", features = ["tokio"] }
+shared-todo = { path = "../shared-todo" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

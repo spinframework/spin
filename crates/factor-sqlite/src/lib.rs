@@ -4,8 +4,6 @@ pub mod runtime_config;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use host::InstanceState;
-
 use async_trait::async_trait;
 use spin_factor_otel::OtelFactorState;
 use spin_factors::{Factor, anyhow};
@@ -14,6 +12,7 @@ use spin_world::spin::sqlite3_1_0::sqlite as v3;
 use spin_world::v1::sqlite as v1;
 use spin_world::v2::sqlite as v2;
 
+pub use host::InstanceState;
 pub use runtime_config::RuntimeConfig;
 
 #[derive(Default)]
@@ -168,6 +167,22 @@ impl AppState {
         self.allowed_databases
             .values()
             .any(|stores| stores.contains(label))
+    }
+
+    /// Build a standalone SQLite [`InstanceState`] for a component outside `FactorsExecutor`
+    /// (used by `spin-fast-http` to enforce identical `sqlite_databases` ACLs and connection
+    /// creators on the fast path).
+    pub fn build_instance_state(&self, component_id: &str) -> InstanceState {
+        let allowed_databases = self
+            .allowed_databases
+            .get(component_id)
+            .cloned()
+            .unwrap_or_default();
+        InstanceState::new(
+            allowed_databases,
+            self.connection_creators.clone(),
+            OtelFactorState::default(),
+        )
     }
 }
 

@@ -436,6 +436,13 @@ impl<F: RuntimeFactors> HttpServer<F> {
             (None, "http")
         };
 
+        let sqlite_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_sqlite::SqliteFactor>()
+            .ok()
+            .cloned();
+
         let cfg = spin_fast_http::FastHttpServerConfig {
             listen_addr: self.listen_addr,
             threads: spin_fast_http::detect_worker_threads(),
@@ -447,6 +454,7 @@ impl<F: RuntimeFactors> HttpServer<F> {
             tls_acceptor,
             max_reuse_count: None,
             request_timeout: self.request_deadline,
+            sqlite_app_state,
         };
 
         match spin_fast_http::FastHttpServer::try_build(cfg)? {
