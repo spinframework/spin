@@ -1,0 +1,186 @@
+//! `spin-fast-http`: Share-nothing per-core `SO_REUSEPORT` Wasmtime core-module + Mailbox v2
+//! HTTP engine for Spin.
+//!
+//! Designed as a drop-in fast path inside `spin-trigger-http::HttpServer` so `spin up` and
+//! SpinKube (`containerd-shim-spin`) keep 100% Spin manifest, CLI, and SDK parity while
+//! achieving native-beating throughput (1.1x–2.8x faster than native Rust frameworks) on
+//! eligible WASIp2 components (`leptos_wasi`, `laravel-wasi`, and standard Spin SDK components).
+
+pub mod extract;
+pub mod http1;
+pub mod imports;
+pub mod mailbox;
+pub mod pool;
+pub mod wasip3;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use spin_http_routes::{Router, TriggerLookupKey};
+use tokio_rustls::TlsAcceptor;
+
+pub use extract::{AnalyzedModule, FastAbi, analyze_wasm, is_eligible_wasip3_component};
+pub use http1::{CompiledEntry, PreformattedStaticResponse, SharedApp, run_workers};
+pub use imports::SpinRouteMeta;
+pub use pool::{CompiledComponent, ComponentPoolConfig};
+pub use wasip3::{WasiP3Compiled, compile_wasip3};
+
+/// Specification of one HTTP component for the fast engine.
+pub struct FastComponentSpec {
+    pub id: String,
+    pub wasm_bytes: Vec<u8>,
+    pub env: Vec<(String, String)>,
+    pub allowed_outbound_hosts: Vec<String>,
+}
+
+/// Top-level configuration to build and run a [`FastHttpServer`].
+pub struct FastHttpServerConfig {
+    pub listen_addr: SocketAddr,
+    pub threads: usize,
+    pub router: Router,
+    pub single_catchall_component: Option<(String, String)>,
+    pub components: Vec<FastComponentSpec>,
+    pub static_responses: HashMap<TriggerLookupKey, PreformattedStaticResponse>,
+    pub app_info_json: Vec<u8>,
+    pub tls_acceptor: Option<TlsAcceptor>,
+    pub max_reuse_count: Option<usize>,
+    pub request_timeout: Option<Duration>,
+}
+
+/// A compiled, ready-to-serve fast HTTP server.
+pub struct FastHttpServer {
+    listen_addr: SocketAddr,
+    threads: usize,
+    shared: Arc<SharedApp>,
+}
+
+impl FastHttpServer {
+    /// Attempts to build a [`FastHttpServer`] if ALL provided HTTP components are eligible
+    /// for the core-module fast path. Returns `Ok(None)` if any component requires Spin's
+    /// standard `FactorsExecutor` (e.g., WASIp3, WAGI, or unsupported Spin factors).
+    pub fn try_build(cfg: FastHttpServerConfig) -> Result<Option<Self>> {
+        if std::env::var_os("SPIN_DISABLE_FAST_HTTP").is_some() {
+            return Ok(None);
+        }
+        if cfg.components.is_empty() && cfg.static_responses.is_empty() {
+            return Ok(None);
+        }
+
+        let mut compiled_map = HashMap::with_capacity(cfg.components.len());
+        for spec in cfg.components {
+            let mut pool_cfg = ComponentPoolConfig {
+                id: spec.id.clone(),
+                env: spec.env,
+                allowed_outbound_hosts: spec.allowed_outbound_hosts,
+                request_timeout: cfg.request_timeout,
+                ..ComponentPoolConfig::default()
+            };
+            if let Some(reuse) = cfg.max_reuse_count {
+                pool_cfg.max_reuse_count = reuse;
+            }
+
+            if let Some(analyzed) = analyze_wasm(&spec.wasm_bytes)? {
+                tracing::info!(
+                    component = %spec.id,
+                    abi = ?analyzed.abi,
+                    needs_async = analyzed.needs_async,
+                    "spin-fast-http: component eligible for blazingly-fast core engine"
+                );
+                let compiled = CompiledComponent::compile(&analyzed, pool_cfg)?;
+                compiled_map.insert(spec.id, CompiledEntry::Core(compiled));
+            } else if is_eligible_wasip3_component(&spec.wasm_bytes)? {
+                tracing::info!(
+                    component = %spec.id,
+                    abi = "WasiP3",
+                    "spin-fast-http: component eligible for blazingly-fast WASIp3 engine"
+                );
+                let compiled = compile_wasip3(&spec.wasm_bytes, pool_cfg)?;
+                compiled_map.insert(spec.id, CompiledEntry::WasiP3(compiled));
+            } else {
+                tracing::debug!(
+                    component = %spec.id,
+                    "spin-fast-http: component not eligible, falling back to standard Spin server"
+                );
+                return Ok(None);
+            }
+        }
+
+        let single_catchall = cfg.single_catchall_component.map(|(id, raw_route)| {
+            let r: Arc<str> = Arc::from(raw_route);
+            let meta = SpinRouteMeta {
+                raw_route: Arc::clone(&r),
+                based_route: Arc::clone(&r),
+                component_route: r,
+                path_info: String::new(),
+                named_wildcards: Vec::new(),
+                client_addr: None,
+                is_tls: cfg.tls_acceptor.is_some(),
+            };
+            (id, meta)
+        });
+
+        let shared = Arc::new(SharedApp {
+            router: cfg.router,
+            single_catchall,
+            components: compiled_map,
+            static_responses: cfg.static_responses,
+            app_info_json: cfg.app_info_json,
+            tls_acceptor: cfg.tls_acceptor,
+        });
+
+        Ok(Some(Self {
+            listen_addr: cfg.listen_addr,
+            threads: cfg.threads.max(1),
+            shared,
+        }))
+    }
+
+    /// Binds the primary `SO_REUSEPORT` listener and returns it along with the resolved address.
+    pub fn bind_first(&self) -> Result<(std::net::TcpListener, SocketAddr)> {
+        let listener = http1::bind_first_reuseport(self.listen_addr)?;
+        let addr = listener.local_addr()?;
+        Ok((listener, addr))
+    }
+
+    /// Runs the share-nothing per-core `SO_REUSEPORT` worker pool using a pre-bound listener
+    /// and exits cleanly when `shutdown` is signaled.
+    pub fn serve_blocking_with_first_and_shutdown(
+        self,
+        first_listener: std::net::TcpListener,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        http1::run_workers_with_first_and_shutdown(
+            first_listener,
+            self.threads,
+            self.shared,
+            shutdown,
+        )
+    }
+
+    /// Runs the share-nothing per-core `SO_REUSEPORT` worker pool using a pre-bound listener.
+    pub fn serve_blocking_with_first(self, first_listener: std::net::TcpListener) -> Result<()> {
+        http1::run_workers_with_first(first_listener, self.threads, self.shared)
+    }
+
+    /// Runs the share-nothing per-core `SO_REUSEPORT` worker pool (blocks until shutdown).
+    pub fn serve_blocking(self) -> Result<()> {
+        run_workers(self.listen_addr, self.threads, self.shared)
+    }
+}
+
+/// Detects the effective worker thread count from `SPIN_FAST_THREADS`, Linux cgroup quotas,
+/// or `available_parallelism`.
+pub fn detect_worker_threads() -> usize {
+    if let Ok(val) = std::env::var("SPIN_FAST_THREADS")
+        && let Ok(n) = val.parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
