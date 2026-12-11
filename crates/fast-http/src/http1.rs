@@ -268,6 +268,7 @@ struct ParsedHead {
     content_length: usize,
     chunked: bool,
     keep_alive: bool,
+    expect_continue: bool,
 }
 
 /// Zero-allocation HTTP/1.1 request head parser.
@@ -300,8 +301,10 @@ fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead>, u16> {
 
     let headers_start = line_end + 2;
     let headers_end = header_end_rel;
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
+    let mut has_transfer_encoding = false;
     let mut chunked = false;
+    let mut expect_continue = false;
 
     let mut cursor = headers_start;
     while cursor < headers_end {
@@ -312,9 +315,9 @@ fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead>, u16> {
         if line.is_empty() {
             continue;
         }
-        // Fast-skip headers that don't start with 'c'/'C' or 't'/'T'
+        // Fast-skip headers that don't start with 'c'/'C', 't'/'T', or 'e'/'E'
         let first = line[0] | 0x20;
-        if first != b'c' && first != b't' {
+        if first != b'c' && first != b't' && first != b'e' {
             continue;
         }
         let Some(colon) = memchr::memchr(b':', line) else {
@@ -326,16 +329,28 @@ fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead>, u16> {
             let Ok(s) = std::str::from_utf8(val) else {
                 return Err(400);
             };
+            // Reject non-ASCII-digit characters (e.g. "+10", spaces, comma-separated conflicting values)
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(400);
+            }
             let Ok(n) = s.parse::<usize>() else {
                 return Err(400);
             };
             if n > MAX_BODY_BYTES {
                 return Err(413);
             }
-            content_length = n;
+            if let Some(prev) = content_length
+                && prev != n
+            {
+                return Err(400);
+            }
+            content_length = Some(n);
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
-            if val.windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked")) {
+            has_transfer_encoding = true;
+            if val.eq_ignore_ascii_case(b"chunked") {
                 chunked = true;
+            } else {
+                return Err(400);
             }
         } else if name.eq_ignore_ascii_case(b"connection") {
             if val.eq_ignore_ascii_case(b"close") {
@@ -343,7 +358,18 @@ fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead>, u16> {
             } else if val.eq_ignore_ascii_case(b"keep-alive") {
                 keep_alive = true;
             }
+        } else if name.eq_ignore_ascii_case(b"expect") {
+            if val.eq_ignore_ascii_case(b"100-continue") {
+                expect_continue = true;
+            } else {
+                return Err(417);
+            }
         }
+    }
+
+    // RFC 9112 §6.3: reject messages containing both Transfer-Encoding and Content-Length.
+    if has_transfer_encoding && content_length.is_some() {
+        return Err(400);
     }
 
     Ok(Some(ParsedHead {
@@ -353,9 +379,10 @@ fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead>, u16> {
         headers_start,
         headers_end,
         body_start,
-        content_length,
+        content_length: content_length.unwrap_or(0),
         chunked,
         keep_alive,
+        expect_continue,
     }))
 }
 
@@ -422,6 +449,17 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
                 }
             }
         };
+
+        // Acknowledge Expect: 100-continue before waiting for the request body.
+        if head.expect_continue
+            && (head.chunked || head.content_length > 0)
+            && rbuf.len() <= head.body_start
+            && write_all_fast_tcp(&mut stream, b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .is_err()
+        {
+            return;
+        }
 
         // Read body if present
         let (body_slice_range, consumed) = if head.chunked {
@@ -530,6 +568,18 @@ async fn serve_generic_conn<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         };
+
+        // Acknowledge Expect: 100-continue before waiting for the request body.
+        if head.expect_continue
+            && (head.chunked || head.content_length > 0)
+            && rbuf.len() <= head.body_start
+            && stream
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .is_err()
+        {
+            return;
+        }
 
         let need = head.body_start + head.content_length;
         while rbuf.len() < need {
