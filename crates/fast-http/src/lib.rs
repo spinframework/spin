@@ -11,6 +11,7 @@ pub mod http1;
 pub mod imports;
 pub mod mailbox;
 pub mod pool;
+pub mod wasip3;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -21,10 +22,11 @@ use anyhow::Result;
 use spin_http_routes::{Router, TriggerLookupKey};
 use tokio_rustls::TlsAcceptor;
 
-pub use extract::{AnalyzedModule, FastAbi, analyze_wasm};
-pub use http1::{PreformattedStaticResponse, SharedApp, run_workers};
+pub use extract::{AnalyzedModule, FastAbi, analyze_wasm, is_eligible_wasip3_component};
+pub use http1::{CompiledEntry, PreformattedStaticResponse, SharedApp, run_workers};
 pub use imports::SpinRouteMeta;
 pub use pool::{CompiledComponent, ComponentPoolConfig};
+pub use wasip3::{WasiP3Compiled, compile_wasip3};
 
 /// Specification of one HTTP component for the fast engine.
 pub struct FastComponentSpec {
@@ -69,19 +71,6 @@ impl FastHttpServer {
 
         let mut compiled_map = HashMap::with_capacity(cfg.components.len());
         for spec in cfg.components {
-            let Some(analyzed) = analyze_wasm(&spec.wasm_bytes)? else {
-                tracing::debug!(
-                    component = %spec.id,
-                    "spin-fast-http: component not eligible, falling back to standard Spin server"
-                );
-                return Ok(None);
-            };
-            tracing::info!(
-                component = %spec.id,
-                abi = ?analyzed.abi,
-                needs_async = analyzed.needs_async,
-                "spin-fast-http: component eligible for blazingly-fast core engine"
-            );
             let mut pool_cfg = ComponentPoolConfig {
                 id: spec.id.clone(),
                 env: spec.env,
@@ -92,8 +81,31 @@ impl FastHttpServer {
             if let Some(reuse) = cfg.max_reuse_count {
                 pool_cfg.max_reuse_count = reuse;
             }
-            let compiled = CompiledComponent::compile(&analyzed, pool_cfg)?;
-            compiled_map.insert(spec.id, compiled);
+
+            if let Some(analyzed) = analyze_wasm(&spec.wasm_bytes)? {
+                tracing::info!(
+                    component = %spec.id,
+                    abi = ?analyzed.abi,
+                    needs_async = analyzed.needs_async,
+                    "spin-fast-http: component eligible for blazingly-fast core engine"
+                );
+                let compiled = CompiledComponent::compile(&analyzed, pool_cfg)?;
+                compiled_map.insert(spec.id, CompiledEntry::Core(compiled));
+            } else if is_eligible_wasip3_component(&spec.wasm_bytes)? {
+                tracing::info!(
+                    component = %spec.id,
+                    abi = "WasiP3",
+                    "spin-fast-http: component eligible for blazingly-fast WASIp3 engine"
+                );
+                let compiled = compile_wasip3(&spec.wasm_bytes, pool_cfg)?;
+                compiled_map.insert(spec.id, CompiledEntry::WasiP3(compiled));
+            } else {
+                tracing::debug!(
+                    component = %spec.id,
+                    "spin-fast-http: component not eligible, falling back to standard Spin server"
+                );
+                return Ok(None);
+            }
         }
 
         let single_catchall = cfg.single_catchall_component.map(|(id, raw_route)| {

@@ -403,6 +403,74 @@ pub fn compile_or_load_cached(
         .map_err(|e| anyhow::anyhow!("failed to compile core Wasm module: {e}"))
 }
 
+/// Checks whether a Wasm component exports `wasi:http/handler@0.3.*` and only imports standard
+/// WASI interfaces supported by `wasmtime-wasi` + `wasmtime-wasi-http` p3 (no Spin factors).
+pub fn is_eligible_wasip3_component(wasm: &[u8]) -> Result<bool> {
+    if !wasm.starts_with(b"\0asm\x0d\0") {
+        return Ok(false);
+    }
+    let mut depth = 0usize;
+    let mut has_p3_handler_export = false;
+    for payload in wasmparser::Parser::new(0).parse_all(wasm) {
+        let payload = payload?;
+        match payload {
+            wasmparser::Payload::Version {
+                encoding: wasmparser::Encoding::Component,
+                ..
+            } => {
+                depth += 1;
+            }
+            wasmparser::Payload::ModuleSection { .. } => {
+                depth += 1;
+            }
+            wasmparser::Payload::End(_) => {
+                depth = depth.saturating_sub(1);
+            }
+            wasmparser::Payload::ComponentImportSection(reader) if depth == 1 => {
+                for imp in reader {
+                    let imp = imp?;
+                    let name = imp.name.name;
+                    if !is_supported_wasip3_component_import(name) {
+                        tracing::debug!(
+                            import = name,
+                            "spin-fast-http: unsupported WASIp3 component import, falling back"
+                        );
+                        return Ok(false);
+                    }
+                }
+            }
+            wasmparser::Payload::ComponentExportSection(reader) if depth == 1 => {
+                for exp in reader {
+                    let exp = exp?;
+                    if exp.name.name.starts_with("wasi:http/handler@0.3.") {
+                        has_p3_handler_export = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(has_p3_handler_export)
+}
+
+fn is_supported_wasip3_component_import(name: &str) -> bool {
+    // Allow standard WASI Preview 2 and Preview 3 interfaces provided by
+    // `wasmtime_wasi::{p2, p3}` and `wasmtime_wasi_http::p3`.
+    // Reject any Spin factor (`fermyon:spin/*`, `spin:*`) or outbound HTTP client
+    // (`wasi:http/client@0.3.*`, `wasi:http/outgoing-handler@0.2.*`) so Spin's
+    // `OutboundHttpFactor` host allowlist stays enforced on stock Spin.
+    if name.starts_with("wasi:http/client@") || name.starts_with("wasi:http/outgoing-handler@") {
+        return false;
+    }
+    name.starts_with("wasi:cli/")
+        || name.starts_with("wasi:clocks/")
+        || name.starts_with("wasi:filesystem/")
+        || name.starts_with("wasi:http/")
+        || name.starts_with("wasi:io/")
+        || name.starts_with("wasi:random/")
+        || name.starts_with("wasi:sockets/")
+}
+
 fn tmp_path_for(path: &Path) -> PathBuf {
     let pid = std::process::id();
     let mut name = path

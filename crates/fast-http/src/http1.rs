@@ -20,6 +20,13 @@ use tokio_rustls::TlsAcceptor;
 use crate::imports::{SpinRouteMeta, reason};
 use crate::mailbox::write_simple_error;
 use crate::pool::{CompiledComponent, GuestInstance, RequestSlice, WorkerPool, execute_request};
+use crate::wasip3::{P3WorkerPool, WasiP3Compiled, execute_wasip3};
+
+/// A compiled component entry for the fast HTTP engine (core WASIp2/mailbox or WASIp3).
+pub enum CompiledEntry {
+    Core(Arc<CompiledComponent>),
+    WasiP3(Arc<WasiP3Compiled>),
+}
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -56,7 +63,7 @@ pub struct SharedApp {
     pub router: Router,
     /// When there is a single catch-all `/...` component route, skip `routefinder` on the hot path.
     pub single_catchall: Option<(String, SpinRouteMeta)>,
-    pub components: HashMap<String, Arc<CompiledComponent>>,
+    pub components: HashMap<String, CompiledEntry>,
     pub static_responses: HashMap<TriggerLookupKey, PreformattedStaticResponse>,
     pub app_info_json: Vec<u8>,
     pub tls_acceptor: Option<TlsAcceptor>,
@@ -66,7 +73,9 @@ pub struct SharedApp {
 struct WorkerState {
     shared: Arc<SharedApp>,
     pools: HashMap<String, Rc<RefCell<WorkerPool>>>,
+    p3_pools: HashMap<String, Rc<RefCell<P3WorkerPool>>>,
     single_pool: Option<Rc<RefCell<WorkerPool>>>,
+    single_p3_pool: Option<Rc<RefCell<P3WorkerPool>>>,
     /// Single-core hot instance for sync `single_catchall` apps: zero pop/push, 100% L1/L2 cache hit.
     hot_single: RefCell<Option<GuestInstance>>,
     /// Coarse monotonic seconds counter ticked once per second on this worker (avoids per-request timer wheel ops).
@@ -75,41 +84,67 @@ struct WorkerState {
 
 impl WorkerState {
     fn new(shared: Arc<SharedApp>) -> Self {
-        let mut pools = HashMap::with_capacity(shared.components.len());
-        for (id, comp) in &shared.components {
-            pools.insert(
-                id.clone(),
-                Rc::new(RefCell::new(WorkerPool::new(Arc::clone(comp)))),
-            );
+        let mut pools = HashMap::new();
+        let mut p3_pools = HashMap::new();
+        for (id, entry) in &shared.components {
+            match entry {
+                CompiledEntry::Core(comp) => {
+                    pools.insert(
+                        id.clone(),
+                        Rc::new(RefCell::new(WorkerPool::new(Arc::clone(comp)))),
+                    );
+                }
+                CompiledEntry::WasiP3(comp) => {
+                    p3_pools.insert(
+                        id.clone(),
+                        Rc::new(RefCell::new(P3WorkerPool::new(Arc::clone(comp)))),
+                    );
+                }
+            }
         }
         let single_pool = shared
             .single_catchall
             .as_ref()
             .and_then(|(id, _)| pools.get(id).cloned());
+        let single_p3_pool = shared
+            .single_catchall
+            .as_ref()
+            .and_then(|(id, _)| p3_pools.get(id).cloned());
         Self {
             shared,
             pools,
+            p3_pools,
             single_pool,
+            single_p3_pool,
             hot_single: RefCell::new(None),
             coarse_secs: Cell::new(0),
         }
     }
 
     async fn prewarm(&self) {
-        if let Some((comp_id, _)) = &self.shared.single_catchall {
-            let compiled = &self.shared.components[comp_id];
-            if !compiled.needs_async
-                && let Ok(inst) = WorkerPool::instantiate_from(compiled).await
-            {
-                *self.hot_single.borrow_mut() = Some(inst);
-                return;
-            }
+        if let Some((comp_id, _)) = &self.shared.single_catchall
+            && let CompiledEntry::Core(compiled) = &self.shared.components[comp_id]
+            && !compiled.needs_async
+            && let Ok(inst) = WorkerPool::instantiate_from(compiled).await
+        {
+            *self.hot_single.borrow_mut() = Some(inst);
+            return;
         }
         for (id, pool) in &self.pools {
-            let compiled = &self.shared.components[id];
-            for _ in 0..2 {
-                if let Ok(inst) = WorkerPool::instantiate_from(compiled).await {
-                    pool.borrow_mut().checkin(inst);
+            if let CompiledEntry::Core(compiled) = &self.shared.components[id] {
+                for _ in 0..2 {
+                    if let Ok(inst) = WorkerPool::instantiate_from(compiled).await {
+                        pool.borrow_mut().checkin(inst);
+                    }
+                }
+            }
+        }
+        for (id, pool) in &self.p3_pools {
+            if let CompiledEntry::WasiP3(compiled) = &self.shared.components[id] {
+                for _ in 0..2 {
+                    if let Ok(inst) = P3WorkerPool::instantiate_from(compiled).await {
+                        pool.borrow_mut().checkin(inst);
+                    }
                 }
             }
         }
@@ -614,59 +649,105 @@ async fn dispatch_http_request(
 
     // 2. Single catch-all `/...` fast path (zero routing, zero Arc clone, zero fiber when sync!)
     if let Some((comp_id, base_meta)) = &state.shared.single_catchall {
-        let compiled = &state.shared.components[comp_id];
-        if !compiled.needs_async {
-            // Ultra-fast synchronous single-core hot instance: ZERO Vec pop/push, ZERO Arc clone,
-            // ZERO Wasmtime fiber switch, 100% L1/L2 cache residency across all connections!
-            {
-                let mut slot = state.hot_single.borrow_mut();
-                if let Some(inst) = slot.as_mut() {
-                    let (_status, reusable) =
-                        inst.execute_sync(compiled, req, base_meta, client_addr, is_tls, wbuf);
-                    if !reusable {
-                        *slot = None;
+        match &state.shared.components[comp_id] {
+            CompiledEntry::Core(compiled) => {
+                if !compiled.needs_async {
+                    // Ultra-fast synchronous single-core hot instance: ZERO Vec pop/push, ZERO Arc clone,
+                    // ZERO Wasmtime fiber switch, 100% L1/L2 cache residency across all connections!
+                    {
+                        let mut slot = state.hot_single.borrow_mut();
+                        if let Some(inst) = slot.as_mut() {
+                            let (_status, reusable) = inst.execute_sync(
+                                compiled,
+                                req,
+                                base_meta,
+                                client_addr,
+                                is_tls,
+                                wbuf,
+                            );
+                            if !reusable {
+                                *slot = None;
+                            }
+                            return;
+                        }
+                    }
+                    match WorkerPool::instantiate_from(compiled).await {
+                        Ok(mut inst) => {
+                            let (_status, reusable) = inst.execute_sync(
+                                compiled,
+                                req,
+                                base_meta,
+                                client_addr,
+                                is_tls,
+                                wbuf,
+                            );
+                            if reusable {
+                                *state.hot_single.borrow_mut() = Some(inst);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(?err, "spin-fast-http: instantiation error");
+                            write_simple_error(wbuf, 500, b"Internal Server Error");
+                        }
+                    }
+                    return;
+                }
+                if let Some(pool_rc) = &state.single_pool {
+                    let popped = pool_rc.borrow_mut().try_pop();
+                    let inst_res = match popped {
+                        Some(inst) => Ok(inst),
+                        None => WorkerPool::instantiate_from(compiled).await,
+                    };
+                    match inst_res {
+                        Ok(mut inst) => {
+                            let mut meta = base_meta.clone();
+                            meta.client_addr = Some(client_addr);
+                            meta.is_tls = is_tls;
+                            let (_status, reusable) =
+                                execute_request(compiled, &mut inst, req, meta, wbuf).await;
+                            if reusable {
+                                pool_rc.borrow_mut().checkin(inst);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(?err, "spin-fast-http: instantiation error");
+                            write_simple_error(wbuf, 500, b"Internal Server Error");
+                        }
                     }
                     return;
                 }
             }
-            match WorkerPool::instantiate_from(compiled).await {
-                Ok(mut inst) => {
-                    let (_status, reusable) =
-                        inst.execute_sync(compiled, req, base_meta, client_addr, is_tls, wbuf);
-                    if reusable {
-                        *state.hot_single.borrow_mut() = Some(inst);
+            CompiledEntry::WasiP3(compiled) => {
+                if let Some(pool_rc) = &state.single_p3_pool {
+                    let popped = pool_rc.borrow_mut().try_pop();
+                    let inst_res = match popped {
+                        Some(inst) => Ok(inst),
+                        None => P3WorkerPool::instantiate_from(compiled).await,
+                    };
+                    match inst_res {
+                        Ok(mut inst) => {
+                            let (_status, reusable) = execute_wasip3(
+                                compiled,
+                                &mut inst,
+                                req,
+                                base_meta,
+                                client_addr,
+                                is_tls,
+                                wbuf,
+                            )
+                            .await;
+                            if reusable {
+                                pool_rc.borrow_mut().checkin(inst);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!(?err, "spin-fast-http: wasip3 instantiation error");
+                            write_simple_error(wbuf, 500, b"Internal Server Error");
+                        }
                     }
-                }
-                Err(err) => {
-                    tracing::error!(?err, "spin-fast-http: instantiation error");
-                    write_simple_error(wbuf, 500, b"Internal Server Error");
+                    return;
                 }
             }
-            return;
-        }
-        if let Some(pool_rc) = &state.single_pool {
-            let popped = pool_rc.borrow_mut().try_pop();
-            let inst_res = match popped {
-                Some(inst) => Ok(inst),
-                None => WorkerPool::instantiate_from(compiled).await,
-            };
-            match inst_res {
-                Ok(mut inst) => {
-                    let mut meta = base_meta.clone();
-                    meta.client_addr = Some(client_addr);
-                    meta.is_tls = is_tls;
-                    let (_status, reusable) =
-                        execute_request(compiled, &mut inst, req, meta, wbuf).await;
-                    if reusable {
-                        pool_rc.borrow_mut().checkin(inst);
-                    }
-                }
-                Err(err) => {
-                    tracing::error!(?err, "spin-fast-http: instantiation error");
-                    write_simple_error(wbuf, 500, b"Internal Server Error");
-                }
-            }
-            return;
         }
     }
 
@@ -694,11 +775,6 @@ async fn dispatch_http_request(
         return;
     };
 
-    let Some(pool_rc) = state.pools.get(comp_id) else {
-        write_simple_error(wbuf, 500, b"Unknown component");
-        return;
-    };
-
     let meta = SpinRouteMeta {
         raw_route: Arc::from(route_match.raw_route()),
         based_route: Arc::from(route_match.based_route()),
@@ -708,22 +784,60 @@ async fn dispatch_http_request(
         is_tls,
     };
 
-    let compiled = &state.shared.components[comp_id];
-    let popped = pool_rc.borrow_mut().try_pop();
-    let inst_res = match popped {
-        Some(inst) => Ok(inst),
-        None => WorkerPool::instantiate_from(compiled).await,
+    let Some(entry) = state.shared.components.get(comp_id) else {
+        write_simple_error(wbuf, 500, b"Unknown component");
+        return;
     };
-    match inst_res {
-        Ok(mut inst) => {
-            let (_status, reusable) = execute_request(compiled, &mut inst, req, meta, wbuf).await;
-            if reusable {
-                pool_rc.borrow_mut().checkin(inst);
+
+    match entry {
+        CompiledEntry::Core(compiled) => {
+            let Some(pool_rc) = state.pools.get(comp_id) else {
+                write_simple_error(wbuf, 500, b"Unknown component");
+                return;
+            };
+            let popped = pool_rc.borrow_mut().try_pop();
+            let inst_res = match popped {
+                Some(inst) => Ok(inst),
+                None => WorkerPool::instantiate_from(compiled).await,
+            };
+            match inst_res {
+                Ok(mut inst) => {
+                    let (_status, reusable) =
+                        execute_request(compiled, &mut inst, req, meta, wbuf).await;
+                    if reusable {
+                        pool_rc.borrow_mut().checkin(inst);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(?err, "spin-fast-http: instantiation error");
+                    write_simple_error(wbuf, 500, b"Internal Server Error");
+                }
             }
         }
-        Err(err) => {
-            tracing::error!(?err, "spin-fast-http: instantiation error");
-            write_simple_error(wbuf, 500, b"Internal Server Error");
+        CompiledEntry::WasiP3(compiled) => {
+            let Some(pool_rc) = state.p3_pools.get(comp_id) else {
+                write_simple_error(wbuf, 500, b"Unknown component");
+                return;
+            };
+            let popped = pool_rc.borrow_mut().try_pop();
+            let inst_res = match popped {
+                Some(inst) => Ok(inst),
+                None => P3WorkerPool::instantiate_from(compiled).await,
+            };
+            match inst_res {
+                Ok(mut inst) => {
+                    let (_status, reusable) =
+                        execute_wasip3(compiled, &mut inst, req, &meta, client_addr, is_tls, wbuf)
+                            .await;
+                    if reusable {
+                        pool_rc.borrow_mut().checkin(inst);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(?err, "spin-fast-http: wasip3 instantiation error");
+                    write_simple_error(wbuf, 500, b"Internal Server Error");
+                }
+            }
         }
     }
 }

@@ -11,6 +11,8 @@ anyhow = { workspace = true }
 bytes = { workspace = true }
 cbc = { version = "0.1", features = ["std"] }
 getrandom = "0.2"
+http = { workspace = true }
+http-body-util = { workspace = true }
 memchr = "2"
 reqwest = { workspace = true }
 ring = "0.17"
@@ -22,6 +24,8 @@ tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 wasmparser = { workspace = true }
 wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }
+wasmtime-wasi-http = { workspace = true }
 
 [lints]
 workspace = true

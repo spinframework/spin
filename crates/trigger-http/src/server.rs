@@ -345,10 +345,10 @@ impl<F: RuntimeFactors> HttpServer<F> {
                 continue;
             }
 
-            // Only accelerate WASIp2 components; WASIp3, WAGI, and legacy Spin 0.x use standard Spin.
+            // Accelerate WASIp2 and WASIp3 components; WAGI and legacy Spin 0.x use standard Spin.
             if !matches!(
                 self.component_handler_types.get(comp_id),
-                Some(HandlerType::Wasi0_2(_))
+                Some(HandlerType::Wasi0_2(_) | HandlerType::Wasi0_3(_))
             ) {
                 return Ok(None);
             }

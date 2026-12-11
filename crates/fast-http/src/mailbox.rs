@@ -239,7 +239,7 @@ impl LeanMailbox {
 }
 
 #[inline]
-fn push_u64_decimal(out: &mut Vec<u8>, mut n: u64) {
+pub(crate) fn push_u64_decimal(out: &mut Vec<u8>, mut n: u64) {
     let mut buf = [0u8; 20];
     let mut i = 20;
     if n == 0 {
@@ -255,7 +255,7 @@ fn push_u64_decimal(out: &mut Vec<u8>, mut n: u64) {
 }
 
 #[inline]
-fn push_status_line(out: &mut Vec<u8>, status: u16) {
+pub(crate) fn push_status_line(out: &mut Vec<u8>, status: u16) {
     match status {
         200 => out.extend_from_slice(b"HTTP/1.1 200 OK\r\n"),
         204 => out.extend_from_slice(b"HTTP/1.1 204 No Content\r\n"),
