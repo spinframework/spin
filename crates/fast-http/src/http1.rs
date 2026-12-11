@@ -674,6 +674,7 @@ async fn serve_generic_conn<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
+const MAX_CHUNK_FRAMING_BYTES: usize = 2 * 1024 * 1024;
 
 async fn read_chunked<S: AsyncRead + Unpin>(
     stream: &mut S,
@@ -683,6 +684,7 @@ async fn read_chunked<S: AsyncRead + Unpin>(
 ) -> Result<(Vec<u8>, usize), u16> {
     let mut out = Vec::new();
     let mut cursor = body_start;
+    let mut total_framing_bytes: usize = 0;
     loop {
         // Read chunk-size line with strict byte bound to prevent unbounded memory growth.
         let size_end = loop {
@@ -700,6 +702,10 @@ async fn read_chunked<S: AsyncRead + Unpin>(
                 Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
             }
         };
+        total_framing_bytes = total_framing_bytes.saturating_add((size_end - cursor) + 4);
+        if total_framing_bytes > MAX_CHUNK_FRAMING_BYTES {
+            return Err(413);
+        }
         let line = &rbuf[cursor..size_end];
         let hex_part = line.split(|&b| b == b';').next().unwrap_or(line);
         let Ok(s) = std::str::from_utf8(hex_part) else {
