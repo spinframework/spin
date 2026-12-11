@@ -118,6 +118,7 @@ bench_spin_mode() {
       sleep 0.25
     done
     bench_url "$mode_name /$feat" "http://127.0.0.1:$port/$feat"
+    pkill -P "$pid" 2>/dev/null || true
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done

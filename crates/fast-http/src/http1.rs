@@ -161,8 +161,11 @@ impl WorkerState {
         }
         for (id, pool) in &self.p3_pools {
             if let CompiledEntry::WasiP3(compiled) = &self.shared.components[id] {
+                let worker_http = pool.borrow().worker_outbound_http();
                 for _ in 0..2 {
-                    if let Ok(inst) = P3WorkerPool::instantiate_from(compiled).await {
+                    if let Ok(inst) =
+                        P3WorkerPool::instantiate_from(compiled, worker_http.as_ref()).await
+                    {
                         pool.borrow_mut().checkin(inst);
                     }
                 }
@@ -1047,7 +1050,10 @@ async fn dispatch_http_request_inner(
                     let popped = pool_rc.borrow_mut().try_pop();
                     let inst_res = match popped {
                         Some(inst) => Ok(inst),
-                        None => P3WorkerPool::instantiate_from(compiled).await,
+                        None => {
+                            let worker_http = pool_rc.borrow().worker_outbound_http();
+                            P3WorkerPool::instantiate_from(compiled, worker_http.as_ref()).await
+                        }
                     };
                     match inst_res {
                         Ok(mut inst) => {
@@ -1168,7 +1174,10 @@ async fn dispatch_http_request_inner(
             let popped = pool_rc.borrow_mut().try_pop();
             let inst_res = match popped {
                 Some(inst) => Ok(inst),
-                None => P3WorkerPool::instantiate_from(compiled).await,
+                None => {
+                    let worker_http = pool_rc.borrow().worker_outbound_http();
+                    P3WorkerPool::instantiate_from(compiled, worker_http.as_ref()).await
+                }
             };
             match inst_res {
                 Ok(mut inst) => {

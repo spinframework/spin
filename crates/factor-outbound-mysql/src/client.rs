@@ -189,7 +189,7 @@ impl Client for MysqlClient {
             .collect::<Vec<_>>();
         let parameters = mysql_async::Params::Positional(db_params);
 
-        let (rows_tx, rows_rx) = mpsc::channel(4);
+        let (rows_tx, rows_rx) = mpsc::channel(64);
         let (err_tx, err_rx) = oneshot::channel();
         let (columns_tx, columns_rx) = oneshot::channel();
 
@@ -420,16 +420,24 @@ fn build_opts(address: &str) -> Result<Opts, mysql_async::Error> {
         .query_pairs_mut()
         .extend_pairs(query_without_ssl);
 
+    let has_pool_param = url
+        .query_pairs()
+        .any(|(k, _)| k == "pool_min" || k == "pool_max");
     let opts: Opts = cleaned_url.as_str().try_into()?;
-    Ok(OptsBuilder::from_opts(opts)
+    let mut builder = OptsBuilder::from_opts(opts)
         .ssl_opts(if use_ssl {
             Some(SslOpts::default())
         } else {
             None
         })
         .prefer_socket(false)
-        .socket(None::<String>)
-        .into())
+        .socket(None::<String>);
+    if !has_pool_param {
+        builder = builder.pool_opts(mysql_async::PoolOpts::new().with_constraints(
+            mysql_async::PoolConstraints::new(16, 64).expect("valid MySQL pool constraints"),
+        ));
+    }
+    Ok(builder.into())
 }
 
 fn convert_value_to<T: FromValue>(value: mysql_async::Value) -> Result<T, v2::Error> {

@@ -60,3 +60,15 @@ Same harness (4 server vCPUs `0-3` vs 4 load-gen vCPUs `4-7`, `oha -z 5s -c 64`,
 | Feature | Before (Serial + Per-Msg Export Lookup) | After (Cached `HandlerType` + Bounded Concurrency) | Speedup |
 |---|---:|---:|---:|
 | **Redis Trigger** (`bench:trigger`, 10k msgs) | 3.42k msg/s *(2.93s)* | **21.1k msg/s** *(0.47s)* | **6.18x** |
+
+## Batch 4 Results (Factor Hot-Path Optimizations vs Batch 1–3)
+
+Same harness (4 server vCPUs `0-3` vs 4 load-gen vCPUs `4-7`, `oha -z 5s -c 64`, 100% HTTP 200):
+
+| Feature / Route | Native Rust (`axum`) | Batch 1–3 | **Batch 4** | Batch 4 Gain | Latency (p50 / p99) |
+|---|---:|---:|---:|---:|---:|
+| **Key-Value** (`GET /kv`) | 78.9k req/s | 32.4k req/s | **59.5k req/s** | **+84%** *(75% of Axum)* | **1.04ms / 2.15ms** |
+| **SQLite** (`GET /sqlite`) | 41.8k req/s | 15.9k req/s | **27.3k req/s** | **+72%** *(65% of Axum)* | **2.26ms / 4.47ms** |
+| **PostgreSQL** (`GET /pg`) | 23.9k req/s | 7.39k req/s | **13.5k req/s** | **+82%** *(56% of Axum)* | **4.27ms / 13.81ms** |
+| **MySQL** (`GET /mysql`) | 25.7k req/s | 6.63k req/s | **12.5k req/s** | **+89%** *(49% of Axum)* | **4.80ms / 11.29ms** |
+| **Outbound HTTP** (`GET /outbound-http`) | 96.7k req/s | 18.4k req/s | **31.4k req/s** | **+71%** *(p99 3.3x lower)* | **2.05ms / 3.13ms** |

@@ -230,6 +230,25 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Returns a clone of this `AppState` backed by a fresh `HttpClients`
+    /// connection pool when no global/factor connection semaphore limit is
+    /// configured (eliminating cross-core Hyper pool mutex contention). When a
+    /// connection limit is active, shares the parent `HttpClients` pool so idle
+    /// sockets holding semaphore permits remain reusable across all workers.
+    pub fn with_worker_http_clients(&self) -> Self {
+        let wasi_http_clients = if self.semaphore.is_limited() {
+            self.wasi_http_clients.clone()
+        } else {
+            wasi::HttpClients::new(self.connection_pooling_enabled)
+        };
+        Self {
+            wasi_http_clients,
+            connection_pooling_enabled: self.connection_pooling_enabled,
+            tcp_nodelay: self.tcp_nodelay,
+            semaphore: self.semaphore.clone(),
+        }
+    }
+
     /// Build a standalone Outbound HTTP [`InstanceState`] outside `FactorsExecutor`
     /// (used by `spin-fast-http` to preserve identical allowlist, blocked-networks,
     /// TLS, pooling, semaphore, and interceptor semantics).

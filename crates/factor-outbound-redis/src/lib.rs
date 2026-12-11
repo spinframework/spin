@@ -2,11 +2,10 @@ mod allowed_hosts;
 mod host;
 pub mod runtime_config;
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 pub use host::InstanceState;
-use moka::sync::Cache;
 use redis::aio::MultiplexedConnection;
 use runtime_config::RuntimeConfig;
 use spin_factor_otel::OtelFactorState;
@@ -34,26 +33,17 @@ impl OutboundRedisFactor {
     }
 }
 
+const REDIS_CACHE_MAX_ENTRIES: usize = 64;
+
 /// Per-`(component_id, address)` cache of `MultiplexedConnection` handles.
 ///
 /// `MultiplexedConnection` is `Clone` and pipelines commands over one async TCP
-/// socket, avoiding a full TCP + AUTH handshake on every `open()` call.
-#[derive(Clone)]
+/// socket, avoiding a full TCP + AUTH handshake on every `open()` call. Uses a
+/// nested `HashMap` under an `RwLock` so hot-path `get()` lookups take a shared
+/// read lock with zero heap allocations.
+#[derive(Clone, Default)]
 pub struct RedisConnectionCache {
-    conns: Arc<Cache<(String, String), MultiplexedConnection>>,
-}
-
-impl Default for RedisConnectionCache {
-    fn default() -> Self {
-        Self {
-            conns: Arc::new(
-                Cache::builder()
-                    .max_capacity(64)
-                    .time_to_idle(Duration::from_secs(300))
-                    .build(),
-            ),
-        }
-    }
+    conns: Arc<RwLock<HashMap<String, HashMap<String, MultiplexedConnection>>>>,
 }
 
 impl RedisConnectionCache {
@@ -62,18 +52,36 @@ impl RedisConnectionCache {
     }
 
     pub fn get(&self, component_id: &str, address: &str) -> Option<MultiplexedConnection> {
-        self.conns
-            .get(&(component_id.to_owned(), address.to_owned()))
+        let guard = self.conns.read().ok()?;
+        guard.get(component_id)?.get(address).cloned()
     }
 
     pub fn insert(&self, component_id: &str, address: &str, conn: MultiplexedConnection) {
-        self.conns
-            .insert((component_id.to_owned(), address.to_owned()), conn);
+        if let Ok(mut guard) = self.conns.write() {
+            let total: usize = guard.values().map(HashMap::len).sum();
+            if total >= REDIS_CACHE_MAX_ENTRIES
+                && !guard
+                    .get(component_id)
+                    .is_some_and(|m| m.contains_key(address))
+            {
+                guard.clear();
+            }
+            guard
+                .entry(component_id.to_owned())
+                .or_default()
+                .insert(address.to_owned(), conn);
+        }
     }
 
     pub fn invalidate(&self, component_id: &str, address: &str) {
-        self.conns
-            .invalidate(&(component_id.to_owned(), address.to_owned()));
+        if let Ok(mut guard) = self.conns.write()
+            && let Some(by_addr) = guard.get_mut(component_id)
+        {
+            by_addr.remove(address);
+            if by_addr.is_empty() {
+                guard.remove(component_id);
+            }
+        }
     }
 }
 

@@ -9477,7 +9477,6 @@ name = "spin-factor-outbound-redis"
 version = "4.4.0-pre0"
 dependencies = [
  "anyhow",
- "moka",
  "opentelemetry-semantic-conventions",
  "redis",
  "serde",

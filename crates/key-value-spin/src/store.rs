@@ -189,24 +189,42 @@ impl SqliteStore {
 #[async_trait]
 impl Store for SqliteStore {
     async fn get(&self, key: &str, max_result_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
-        let reader = self.checkout_reader()?;
-        let name = self.name.clone();
-        let key = key.to_owned();
-        let value = task::spawn_blocking(move || {
+        let value = if self.reader_path.is_some() {
+            // Fast path: WAL-mode read-only reader connection never blocks on
+            // writers and executes indexed PK lookups in ~5-15us, avoiding a
+            // tokio::task::spawn_blocking thread-pool hop per read.
+            let reader = self.checkout_reader()?;
             reader
                 .conn()
                 .lock()
                 .unwrap()
                 .prepare_cached("SELECT value FROM spin_key_value WHERE store=$1 AND key=$2")
                 .map_err(log_error)?
-                .query_map([&name, &key], |row| row.get::<_, Vec<u8>>(0))
+                .query_map([self.name.as_str(), key], |row| row.get::<_, Vec<u8>>(0))
                 .map_err(log_error)?
                 .next()
                 .transpose()
-                .map_err(log_error)
-        })
-        .await
-        .map_err(log_error)??;
+                .map_err(log_error)?
+        } else {
+            let reader = self.checkout_reader()?;
+            let name = self.name.clone();
+            let key = key.to_owned();
+            task::spawn_blocking(move || {
+                reader
+                    .conn()
+                    .lock()
+                    .unwrap()
+                    .prepare_cached("SELECT value FROM spin_key_value WHERE store=$1 AND key=$2")
+                    .map_err(log_error)?
+                    .query_map([&name, &key], |row| row.get::<_, Vec<u8>>(0))
+                    .map_err(log_error)?
+                    .next()
+                    .transpose()
+                    .map_err(log_error)
+            })
+            .await
+            .map_err(log_error)??
+        };
 
         // Currently there's no way to stream single row using the `rusqlite`
         // crate without buffering, so the damage (in terms of host memory
@@ -263,6 +281,17 @@ impl Store for SqliteStore {
     }
 
     async fn exists(&self, key: &str) -> Result<bool, Error> {
+        if self.reader_path.is_some() {
+            let reader = self.checkout_reader()?;
+            return reader
+                .conn()
+                .lock()
+                .unwrap()
+                .prepare_cached("SELECT 1 FROM spin_key_value WHERE store=$1 AND key=$2 LIMIT 1")
+                .map_err(log_error)?
+                .exists([self.name.as_str(), key])
+                .map_err(log_error);
+        }
         let reader = self.checkout_reader()?;
         let name = self.name.clone();
         let key = key.to_owned();

@@ -373,10 +373,70 @@ async fn execute_query_async(
     parameters: Vec<v3::Value>,
     max_result_bytes: usize,
 ) -> Result<QueryAsyncResult, v3::Error> {
+    const INLINE_ROW_LIMIT: usize = 64;
+
+    // Fast path: if the connection lock is immediately available and the
+    // prepared statement is read-only and finishes within `INLINE_ROW_LIMIT`
+    // rows, avoid a `tokio::task::spawn_blocking` thread-pool hop entirely.
+    if let Ok(conn) = connection.try_lock()
+        && let Ok(mut statement) = conn.prepare_cached(query)
+        && statement.readonly()
+    {
+        let columns: Vec<_> = statement.column_names().map(ToOwned::to_owned).collect();
+        let mut buffered = Vec::with_capacity(16);
+        let mut inline_complete = true;
+        let mut inline_err: Option<v3::Error> = None;
+        match statement.query(rusqlite::params_from_iter(convert_data(
+            parameters.iter().cloned(),
+        ))) {
+            Ok(mut rows) => loop {
+                match rows.next().map_err(io_error_v3) {
+                    Ok(None) => break,
+                    Ok(Some(r)) => {
+                        if buffered.len() >= INLINE_ROW_LIMIT {
+                            inline_complete = false;
+                            break;
+                        }
+                        match convert_row(r, max_result_bytes) {
+                            Ok(row) => buffered.push(row),
+                            Err(e) => {
+                                inline_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        inline_err = Some(e);
+                        break;
+                    }
+                }
+            },
+            Err(e) => {
+                inline_err = Some(io_error_v3(e));
+            }
+        }
+        if inline_complete {
+            let (rows_tx, rows_rx) = tokio::sync::mpsc::channel(buffered.len().max(1));
+            let (err_tx, err_rx) = tokio::sync::oneshot::channel();
+            for row in buffered {
+                let _ = rows_tx.try_send(row);
+            }
+            let _ = err_tx.send(match inline_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            });
+            return Ok(QueryAsyncResult {
+                columns,
+                rows: rows_rx,
+                error: err_rx,
+            });
+        }
+    }
+
     let query = query.to_owned();
 
     let (cols_tx, cols_rx) = tokio::sync::oneshot::channel();
-    let (rows_tx, rows_rx) = tokio::sync::mpsc::channel(4);
+    let (rows_tx, rows_rx) = tokio::sync::mpsc::channel(64);
     let (err_tx, err_rx) = tokio::sync::oneshot::channel();
 
     let the_work = move || {

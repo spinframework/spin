@@ -56,12 +56,12 @@ Same 4vCPU vs 4vCPU harness (`oha -z 5s -c 64`, 100% HTTP 200; Redis trigger: 10
 | Spin Feature | Native Rust (`axum`) | Stock Spin | Before (Unoptimized) | **After (Optimized)** | Speedup vs Before |
 |---|---:|---:|---:|---:|---:|
 | **Variables** (`GET /variables`) | 303.2k req/s | 10.9k req/s | 12.5k req/s *(fallback)* | **75.2k req/s** *(fast WASIp3)* | **6.0x** |
-| **Key-Value** (`GET /kv`) | 74.7k req/s | 11.7k req/s | 10.8k req/s *(fallback)* | **32.4k req/s** *(fast WASIp3 + WAL readers)* | **3.0x** |
-| **SQLite** (`GET /sqlite`) | 41.7k req/s | 1.7k req/s | 14.6k req/s *(fast WASIp3)* | **15.9k req/s** *(fast WASIp3 + WAL/mmap)* | **1.09x** *(9.4x Stock)* |
-| **PostgreSQL** (`GET /pg`) | 26.7k req/s | 1.85k req/s | 1.92k req/s *(fallback)* | **7.39k req/s** *(fast WASIp3)* | **3.85x** |
-| **MySQL** (`GET /mysql`) | 19.8k req/s | 35 req/s | 244 req/s *(no pooling)* | **6.63k req/s** *(fast WASIp3 + pool)* | **27.2x** |
-| **Outbound Redis** (`GET /redis`) | 122.2k req/s | 1.58k req/s | 1.66k req/s *(no pooling)* | **35.3k req/s** *(fast WASIp3 + mux)* | **21.3x** |
-| **Outbound HTTP** (`GET /outbound-http`) | 85.1k req/s | 1.70k req/s | 1.70k req/s *(fallback)* | **18.4k req/s** *(fast WASIp3)* | **10.8x** |
+| **Key-Value** (`GET /kv`) | 78.9k req/s | 11.7k req/s | 10.8k req/s *(fallback)* | **59.5k req/s** *(inline WAL readers)* | **5.5x** |
+| **SQLite** (`GET /sqlite`) | 41.8k req/s | 1.7k req/s | 14.6k req/s *(fast WASIp3)* | **27.3k req/s** *(inline WAL + buffered)* | **1.87x** *(16.8x Stock)* |
+| **PostgreSQL** (`GET /pg`) | 23.9k req/s | 1.85k req/s | 1.92k req/s *(fallback)* | **13.5k req/s** *(`prepare_cached` + pool)* | **7.0x** |
+| **MySQL** (`GET /mysql`) | 25.7k req/s | 35 req/s | 244 req/s *(no pooling)* | **12.5k req/s** *(tuned pool + buffered)* | **51.3x** |
+| **Outbound Redis** (`GET /redis`) | 122.2k req/s | 1.58k req/s | 1.66k req/s *(no pooling)* | **35.3k req/s** *(zero-alloc mux cache)* | **21.3x** |
+| **Outbound HTTP** (`GET /outbound-http`) | 96.7k req/s | 1.70k req/s | 1.70k req/s *(fallback)* | **31.4k req/s** *(per-worker `HttpClients`)* | **18.5x** |
 | **Redis Trigger** (`bench:trigger`, 10k msgs) | — | 3.42k msg/s | 3.42k msg/s *(serial)* | **21.1k msg/s** *(cached + concurrent)* | **6.18x** |
 
 ## Getting started
