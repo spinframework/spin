@@ -295,7 +295,7 @@ impl<F: RuntimeFactors> HttpServer<F> {
                     "Couldn't find a free port as we've reached the maximum port number. Consider retrying with a lower base port."
                 );
             }
-            match spin_fast_http::http1::bind_reuseport(addr) {
+            match spin_fast_http::http1::bind_first_reuseport(addr) {
                 Ok(listener) => {
                     let local = listener.local_addr()?;
                     return Ok((listener, local));

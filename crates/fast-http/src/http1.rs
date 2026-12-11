@@ -151,6 +151,25 @@ impl WorkerState {
     }
 }
 
+/// Binds the initial `SO_REUSEPORT` listener, verifying first that no other process
+/// already owns `addr` so two independent Spin apps never silently share one port.
+pub fn bind_first_reuseport(addr: SocketAddr) -> Result<std::net::TcpListener> {
+    if addr.port() != 0 {
+        let domain = if addr.is_ipv4() {
+            Domain::IPV4
+        } else {
+            Domain::IPV6
+        };
+        let probe = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        probe.set_reuse_address(true)?;
+        probe
+            .bind(&addr.into())
+            .with_context(|| format!("failed to bind {addr}"))?;
+        drop(probe);
+    }
+    bind_reuseport(addr)
+}
+
 /// Binds a `SO_REUSEPORT` TCP listener on `addr` (or standard bind if port == 0).
 pub fn bind_reuseport(addr: SocketAddr) -> Result<std::net::TcpListener> {
     let domain = if addr.is_ipv4() {
@@ -229,7 +248,7 @@ pub fn run_workers_with_first(
 
 /// Spawns `threads` share-nothing single-threaded Tokio workers with `SO_REUSEPORT`.
 pub fn run_workers(listen_addr: SocketAddr, threads: usize, shared: Arc<SharedApp>) -> Result<()> {
-    let first_listener = bind_reuseport(listen_addr)?;
+    let first_listener = bind_first_reuseport(listen_addr)?;
     run_workers_with_first(first_listener, threads, shared)
 }
 

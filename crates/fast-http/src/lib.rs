@@ -139,7 +139,7 @@ impl FastHttpServer {
 
     /// Binds the primary `SO_REUSEPORT` listener and returns it along with the resolved address.
     pub fn bind_first(&self) -> Result<(std::net::TcpListener, SocketAddr)> {
-        let listener = http1::bind_reuseport(self.listen_addr)?;
+        let listener = http1::bind_first_reuseport(self.listen_addr)?;
         let addr = listener.local_addr()?;
         Ok((listener, addr))
     }
