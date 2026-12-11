@@ -5,19 +5,23 @@
 //! by running a warm pool of persistent WASIp3 `LocalSet` actors inside each per-core
 //! `SO_REUSEPORT` Tokio worker.
 
+use std::cell::RefCell;
+use std::future::poll_fn;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Poll, Waker};
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
 use http::uri::{Authority, PathAndQuery, Scheme};
 use http::{HeaderMap, Method};
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::{BodyExt as _, Empty, Full};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use wasmtime::component::{Accessor, Component, Linker, ResourceTable};
 use wasmtime::{
     AsContextMut, Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig,
@@ -145,25 +149,80 @@ struct P3WorkItem {
     path_and_query: Option<PathAndQuery>,
     headers: HeaderMap,
     body: Bytes,
-    reply: oneshot::Sender<Result<P3Outcome>>,
+}
+
+/// Zero-allocation single-threaded IPC slot between `execute_wasip3` and its
+/// `LocalSet` WASIp3 actor, replacing `mpsc::unbounded_channel` + per-request
+/// `oneshot::channel` and recycling `HeaderMap` + `spin-client-addr` across requests.
+struct LocalSlot {
+    req: Option<P3WorkItem>,
+    res: Option<Result<P3Outcome>>,
+    closed: bool,
+    actor_waker: Option<Waker>,
+    caller_waker: Option<Waker>,
+    reusable_headers: Option<HeaderMap>,
+    cached_client_addr: Option<(SocketAddr, HeaderValue)>,
+}
+
+impl LocalSlot {
+    fn new() -> Self {
+        Self {
+            req: None,
+            res: None,
+            closed: false,
+            actor_waker: None,
+            caller_waker: None,
+            reusable_headers: Some(HeaderMap::with_capacity(16)),
+            cached_client_addr: None,
+        }
+    }
+
+    #[inline]
+    fn send_reply(&mut self, outcome: Result<P3Outcome>) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.res = Some(outcome);
+        if let Some(w) = self.caller_waker.take() {
+            w.wake();
+        }
+        true
+    }
 }
 
 /// Handle to a persistent `LocalSet` actor running a single long-lived
 /// `Store::run_concurrent` loop for this WASIp3 instance.
 ///
-/// Dropping `P3Instance` closes `tx`, which cleanly terminates the actor task
-/// and returns its `Store` to Wasmtime's pooling allocator. When an instance
-/// retires (reuse limit or error), `execute_wasip3` awaits `task` so the
-/// pooling slot is released before the caller can instantiate a replacement.
+/// Dropping `P3Instance` marks the slot closed and wakes the actor so it exits
+/// cleanly and returns its `Store` to Wasmtime's pooling allocator. When an
+/// instance retires (reuse limit or error), `execute_wasip3` awaits `task` so
+/// the pooling slot is released before the caller can instantiate a replacement.
 pub struct P3Instance {
-    tx: Option<mpsc::UnboundedSender<P3WorkItem>>,
+    slot: Rc<RefCell<LocalSlot>>,
     task: Option<tokio::task::JoinHandle<()>>,
     uses: usize,
 }
 
+impl Drop for P3Instance {
+    fn drop(&mut self) {
+        let mut s = self.slot.borrow_mut();
+        s.closed = true;
+        s.res = None;
+        if let Some(w) = s.actor_waker.take() {
+            w.wake();
+        }
+    }
+}
+
 impl P3Instance {
     async fn retire(&mut self) {
-        self.tx.take();
+        {
+            let mut s = self.slot.borrow_mut();
+            s.closed = true;
+            if let Some(w) = s.actor_waker.take() {
+                w.wake();
+            }
+        }
         if let Some(handle) = self.task.take() {
             let _ = handle.await;
         }
@@ -199,19 +258,32 @@ impl P3WorkerPool {
             .instantiate_async(&mut store)
             .await
             .map_err(|e| anyhow!("wasip3 instantiate failed: {e:?}"))?;
-        let (tx, mut rx) = mpsc::unbounded_channel::<P3WorkItem>();
+        let slot = Rc::new(RefCell::new(LocalSlot::new()));
+        let actor_slot = Rc::clone(&slot);
 
         let task = tokio::task::spawn_local(async move {
-            // Re-enter `store.run_concurrent` every 256 requests so we amortize
-            // `ConcurrentState` setup/teardown by 256x while still periodically
+            // Re-enter `store.run_concurrent` every 4096 requests so we amortize
+            // `ConcurrentState` setup/teardown while still periodically
             // reclaiming any per-session async tables inside Wasmtime.
-            const CONCURRENT_BATCH: usize = 256;
+            const CONCURRENT_BATCH: usize = 4096;
             loop {
                 let mut batch_complete = false;
                 let run_res = store
                     .run_concurrent(async |accessor| {
                         for _ in 0..CONCURRENT_BATCH {
-                            let Some(item) = rx.recv().await else {
+                            let item = poll_fn(|cx| {
+                                let mut s = actor_slot.borrow_mut();
+                                if let Some(item) = s.req.take() {
+                                    Poll::Ready(Some(item))
+                                } else if s.closed {
+                                    Poll::Ready(None)
+                                } else {
+                                    s.actor_waker = Some(cx.waker().clone());
+                                    Poll::Pending
+                                }
+                            })
+                            .await;
+                            let Some(item) = item else {
                                 return;
                             };
                             let P3WorkItem {
@@ -221,7 +293,6 @@ impl P3WorkerPool {
                                 path_and_query,
                                 headers,
                                 body,
-                                reply,
                             } = item;
                             let failed = handle_one_p3(
                                 accessor,
@@ -232,7 +303,7 @@ impl P3WorkerPool {
                                 path_and_query,
                                 headers,
                                 body,
-                                reply,
+                                &actor_slot,
                             )
                             .await;
                             if failed {
@@ -243,13 +314,18 @@ impl P3WorkerPool {
                     })
                     .await;
                 if !batch_complete || run_res.is_err() {
+                    let mut s = actor_slot.borrow_mut();
+                    s.closed = true;
+                    if let Some(w) = s.caller_waker.take() {
+                        w.wake();
+                    }
                     break;
                 }
             }
         });
 
         Ok(P3Instance {
-            tx: Some(tx),
+            slot,
             task: Some(task),
             uses: 0,
         })
@@ -287,31 +363,46 @@ async fn handle_one_p3(
     path_and_query: Option<PathAndQuery>,
     headers: HeaderMap,
     body: Bytes,
-    reply: oneshot::Sender<Result<P3Outcome>>,
+    slot: &Rc<RefCell<LocalSlot>>,
 ) -> bool {
     let p3_req = accessor.with(|mut store| {
         let field_map =
             wasmtime_wasi_http::FieldMap::new_immutable(store.data_mut().http().hooks, headers);
-        let (p3_req, _req_io) = wasmtime_wasi_http::p3::Request::new(
-            method,
-            Some(scheme),
-            authority,
-            path_and_query,
-            field_map,
-            None,
-            Full::new(body),
-        );
-        p3_req
+        if body.is_empty() {
+            let (p3_req, _req_io) = wasmtime_wasi_http::p3::Request::new(
+                method,
+                Some(scheme),
+                authority,
+                path_and_query,
+                field_map,
+                None,
+                Empty::<Bytes>::new(),
+            );
+            p3_req
+        } else {
+            let (p3_req, _req_io) = wasmtime_wasi_http::p3::Request::new(
+                method,
+                Some(scheme),
+                authority,
+                path_and_query,
+                field_map,
+                None,
+                Full::new(body),
+            );
+            p3_req
+        }
     });
 
     let resp = match service.handle(accessor, p3_req).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
-            let _ = reply.send(Err(anyhow!("wasip3 handler error: {e:?}")));
+            slot.borrow_mut()
+                .send_reply(Err(anyhow!("wasip3 handler error: {e:?}")));
             return true;
         }
         Err(e) => {
-            let _ = reply.send(Err(anyhow!("wasip3 handle trap: {e:?}")));
+            slot.borrow_mut()
+                .send_reply(Err(anyhow!("wasip3 handle trap: {e:?}")));
             return true;
         }
     };
@@ -319,7 +410,8 @@ async fn handle_one_p3(
         match accessor.with(|mut store| resp.into_http(store.as_context_mut(), async { Ok(()) })) {
             Ok(r) => r,
             Err(e) => {
-                let _ = reply.send(Err(anyhow!("wasip3 into_http: {e:?}")));
+                slot.borrow_mut()
+                    .send_reply(Err(anyhow!("wasip3 into_http: {e:?}")));
                 return true;
             }
         };
@@ -328,14 +420,11 @@ async fn handle_one_p3(
         // Bounded channel applies backpressure to slow SSE readers, and `closed()` wakes
         // immediately if a subscriber disconnects while the stream is idle.
         let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(16);
-        if reply
-            .send(Ok(P3Outcome::Streaming {
-                status: parts.status.as_u16(),
-                headers: parts.headers,
-                rx: chunk_rx,
-            }))
-            .is_err()
-        {
+        if !slot.borrow_mut().send_reply(Ok(P3Outcome::Streaming {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            rx: chunk_rx,
+        })) {
             return false;
         }
         loop {
@@ -374,12 +463,13 @@ async fn handle_one_p3(
                 }
             }
             Err(e) => {
-                let _ = reply.send(Err(anyhow!("wasip3 body frame: {e:?}")));
+                slot.borrow_mut()
+                    .send_reply(Err(anyhow!("wasip3 body frame: {e:?}")));
                 return true;
             }
         }
     }
-    let _ = reply.send(Ok(P3Outcome::Buffered(
+    slot.borrow_mut().send_reply(Ok(P3Outcome::Buffered(
         parts.status.as_u16(),
         parts.headers,
         p3_body,
@@ -542,6 +632,41 @@ fn format_client_addr_header(addr: SocketAddr) -> Option<HeaderValue> {
     }
 }
 
+#[inline]
+fn fast_header_name(name: &[u8]) -> Result<HeaderName, http::header::InvalidHeaderName> {
+    if name.eq_ignore_ascii_case(b"host") {
+        return Ok(http::header::HOST);
+    }
+    if name.eq_ignore_ascii_case(b"user-agent") {
+        return Ok(http::header::USER_AGENT);
+    }
+    if name.eq_ignore_ascii_case(b"accept") {
+        return Ok(http::header::ACCEPT);
+    }
+    if name.eq_ignore_ascii_case(b"accept-encoding") {
+        return Ok(http::header::ACCEPT_ENCODING);
+    }
+    if name.eq_ignore_ascii_case(b"connection") {
+        return Ok(http::header::CONNECTION);
+    }
+    if name.eq_ignore_ascii_case(b"content-type") {
+        return Ok(http::header::CONTENT_TYPE);
+    }
+    if name.eq_ignore_ascii_case(b"content-length") {
+        return Ok(http::header::CONTENT_LENGTH);
+    }
+    HeaderName::from_bytes(name)
+}
+
+#[inline]
+fn static_or_parse_header_value(s: &str) -> Option<HeaderValue> {
+    match s {
+        "/..." => Some(HeaderValue::from_static("/...")),
+        "/" => Some(HeaderValue::from_static("/")),
+        _ => HeaderValue::from_str(s).ok(),
+    }
+}
+
 pub async fn execute_wasip3(
     compiled: &WasiP3Compiled,
     inst: &mut P3Instance,
@@ -552,12 +677,36 @@ pub async fn execute_wasip3(
     out: &mut Vec<u8>,
 ) -> P3ExecResult {
     out.clear();
-    let method = Method::from_bytes(req.method).unwrap_or(Method::GET);
+    let method = match req.method {
+        b"GET" => Method::GET,
+        b"POST" => Method::POST,
+        b"HEAD" => Method::HEAD,
+        b"PUT" => Method::PUT,
+        b"DELETE" => Method::DELETE,
+        other => Method::from_bytes(other).unwrap_or(Method::GET),
+    };
     let scheme = if is_tls { Scheme::HTTPS } else { Scheme::HTTP };
     let target_str = std::str::from_utf8(req.target).unwrap_or("/");
     let path_and_query = PathAndQuery::try_from(target_str).ok();
 
-    let mut headers = HeaderMap::with_capacity(16);
+    let (mut headers, cached_addr_hv) = {
+        let mut s = inst.slot.borrow_mut();
+        let h = s
+            .reusable_headers
+            .take()
+            .unwrap_or_else(|| HeaderMap::with_capacity(16));
+        let addr_hv = match &s.cached_client_addr {
+            Some((a, hv)) if *a == client_addr => Some(hv.clone()),
+            _ => {
+                let hv = format_client_addr_header(client_addr);
+                if let Some(ref v) = hv {
+                    s.cached_client_addr = Some((client_addr, v.clone()));
+                }
+                hv
+            }
+        };
+        (h, addr_hv)
+    };
     let mut authority: Option<Authority> = None;
 
     // Parse raw HTTP/1.1 header block (`name: value\r\n...`) with SIMD memchr.
@@ -580,8 +729,7 @@ pub async fn execute_wasip3(
         if let Some(colon) = memchr::memchr(b':', line) {
             let name = &line[..colon];
             let value = line[colon + 1..].trim_ascii();
-            if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(name), HeaderValue::from_bytes(value))
-            {
+            if let (Ok(hn), Ok(hv)) = (fast_header_name(name), HeaderValue::from_bytes(value)) {
                 if is_spin_synthetic_header(hn.as_str()) {
                     continue;
                 }
@@ -593,7 +741,7 @@ pub async fn execute_wasip3(
         }
     }
 
-    // Standard Spin synthetic headers (stack-formatted fast paths for full_url and client_addr).
+    // Standard Spin synthetic headers (zero-alloc static fast paths for common routes).
     let scheme_str = if is_tls { "https" } else { "http" };
     let host_str = authority
         .as_ref()
@@ -608,23 +756,23 @@ pub async fn execute_wasip3(
     } else {
         meta.path_info.as_str()
     };
-    if let Ok(v) = HeaderValue::from_str(path_info) {
+    if let Some(v) = static_or_parse_header_value(path_info) {
         headers.insert(HeaderName::from_static("spin-path-info"), v);
     }
-    if let Ok(v) = HeaderValue::from_str(&meta.based_route) {
+    if let Some(v) = static_or_parse_header_value(&meta.based_route) {
         headers.insert(HeaderName::from_static("spin-matched-route"), v);
     }
-    if let Ok(v) = HeaderValue::from_str(&meta.raw_route) {
+    if let Some(v) = static_or_parse_header_value(&meta.raw_route) {
         headers.insert(HeaderName::from_static("spin-raw-component-route"), v);
     }
-    if let Ok(v) = HeaderValue::from_str(&meta.component_route) {
+    if let Some(v) = static_or_parse_header_value(&meta.component_route) {
         headers.insert(HeaderName::from_static("spin-component-route"), v);
     }
     headers.insert(
         HeaderName::from_static("spin-base-path"),
         HeaderValue::from_static("/"),
     );
-    if let Some(v) = format_client_addr_header(client_addr) {
+    if let Some(v) = cached_addr_hv {
         headers.insert(HeaderName::from_static("spin-client-addr"), v);
     }
     for (wild_name, wild_val) in &meta.named_wildcards {
@@ -646,20 +794,24 @@ pub async fn execute_wasip3(
         Bytes::copy_from_slice(req.body)
     };
 
-    let (reply_tx, reply_rx) = oneshot::channel();
-    let send_failed = match inst.tx.as_ref() {
-        Some(tx) => tx
-            .send(P3WorkItem {
+    let send_failed = {
+        let mut s = inst.slot.borrow_mut();
+        if s.closed {
+            true
+        } else {
+            s.req = Some(P3WorkItem {
                 method,
                 scheme,
                 authority,
                 path_and_query,
                 headers,
                 body,
-                reply: reply_tx,
-            })
-            .is_err(),
-        None => true,
+            });
+            if let Some(w) = s.actor_waker.take() {
+                w.wake();
+            }
+            false
+        }
     };
     if send_failed {
         inst.retire().await;
@@ -667,12 +819,23 @@ pub async fn execute_wasip3(
         return P3ExecResult::Buffered(500, false);
     }
 
-    let res = reply_rx.await;
+    let res = poll_fn(|cx| {
+        let mut s = inst.slot.borrow_mut();
+        if let Some(outcome) = s.res.take() {
+            Poll::Ready(Ok(outcome))
+        } else if s.closed {
+            Poll::Ready(Err(()))
+        } else {
+            s.caller_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    })
+    .await;
     inst.uses += 1;
     let reusable = inst.uses < compiled.max_reuse_count;
 
     match res {
-        Ok(Ok(P3Outcome::Buffered(status, resp_headers, p3_body))) => {
+        Ok(Ok(P3Outcome::Buffered(status, mut resp_headers, p3_body))) => {
             if !reusable {
                 inst.retire().await;
             }
@@ -694,6 +857,10 @@ pub async fn execute_wasip3(
             push_u64_decimal(out, body_bytes.len() as u64);
             out.extend_from_slice(b"\r\n\r\n");
             out.extend_from_slice(body_bytes);
+            if reusable {
+                resp_headers.clear();
+                inst.slot.borrow_mut().reusable_headers = Some(resp_headers);
+            }
             P3ExecResult::Buffered(status, reusable)
         }
         Ok(Ok(P3Outcome::Streaming {
@@ -702,8 +869,14 @@ pub async fn execute_wasip3(
             rx,
         })) => {
             // Do not return this instance to the pool while the actor is still streaming;
-            // dropping `tx` ensures the actor exits cleanly once the stream finishes.
-            inst.tx.take();
+            // marking the slot closed ensures the actor exits cleanly once the stream finishes.
+            {
+                let mut s = inst.slot.borrow_mut();
+                s.closed = true;
+                if let Some(w) = s.actor_waker.take() {
+                    w.wake();
+                }
+            }
             let headers = resp_headers
                 .iter()
                 .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
@@ -720,7 +893,7 @@ pub async fn execute_wasip3(
             write_p3_error(out, 500, b"Internal Server Error");
             P3ExecResult::Buffered(500, false)
         }
-        Err(_) => {
+        Err(()) => {
             inst.retire().await;
             tracing::error!("spin-fast-http: wasip3 actor exited unexpectedly");
             write_p3_error(out, 500, b"Internal Server Error");

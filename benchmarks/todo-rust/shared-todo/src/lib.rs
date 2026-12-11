@@ -30,7 +30,7 @@ pub fn seed_todos() -> Vec<Todo> {
         Todo { id: 9, title: "Run 4-vCPU pinned apples-to-apples Rust Todo benchmark".into(), completed: false, tag: "bench".into() },
         Todo { id: 10, title: "Evaluate fast-path SQLite support in spin-fast-http".into(), completed: false, tag: "sqlite".into() },
         Todo { id: 11, title: "Validate SpinKube containerd-shim-spin deployment".into(), completed: false, tag: "k8s".into() },
-        Todo { id: 12, title: "Publish benchmark results comparing Stock Spin, Fork & ntex".into(), completed: false, tag: "release".into() },
+        Todo { id: 12, title: "Publish benchmark results comparing Stock Spin, Fork & Axum".into(), completed: false, tag: "release".into() },
     ]
 }
 
@@ -63,7 +63,7 @@ pub fn render_ssr_html(todos: &[Todo]) -> String {
     out.push_str("<a href=\"/assets/app.css\">CSS Asset</a><a href=\"/api/todos/db\">SQLite DB</a></nav></header>");
     out.push_str("<main class=\"main\"><section class=\"hero\">");
     out.push_str("<h1>Uniform Rust Todo App</h1>");
-    out.push_str("<p class=\"sub\">Identical Rust HTML SSR, JSON, Static Asset, and SQLite routes across Native ntex, Stock Spin, and Spin Blazingly-Fast (Mailbox v2, WASIp2, WASIp3).</p>");
+    out.push_str("<p class=\"sub\">Identical Rust HTML SSR, JSON, Static Asset, and SQLite routes across Native Axum, Stock Spin, and Spin Blazingly-Fast (Mailbox v2, WASIp2, WASIp3).</p>");
     let _ = write!(
         out,
         "<div class=\"stats\"><div class=\"stat\"><span class=\"k\">Total</span><strong>{total}</strong></div>\

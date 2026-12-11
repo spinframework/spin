@@ -1,6 +1,6 @@
 # Uniform Rust Todo Benchmark Suite
 
-Apples-to-apples Rust benchmark comparing **Native Rust (`ntex` + `sqlx`)**, **Stock Spin** (`SPIN_DISABLE_FAST_HTTP=1`), and **this Spin fork (`spin-fast-http`)** across four realistic routes serving byte-for-byte identical responses from a single shared crate (`shared-todo`):
+Apples-to-apples Rust benchmark comparing **Native Rust (`axum` + `sqlx`)**, **Stock Spin** (`SPIN_DISABLE_FAST_HTTP=1`), and **this Spin fork (`spin-fast-http`)** across four realistic routes serving byte-for-byte identical responses from a single shared crate (`shared-todo`):
 
 | Route | Content | Response size |
 |---|---|---:|

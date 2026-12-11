@@ -302,25 +302,23 @@ fn is_supported_import(module: &str, name: &str) -> bool {
         "wasi:cli/terminal-stdin" => name == "get-terminal-stdin",
         "wasi:cli/terminal-stdout" => name == "get-terminal-stdout",
         "wasi:cli/terminal-stderr" => name == "get-terminal-stderr",
-        "wasi:filesystem/types" => matches!(
-            name,
-            "[resource-drop]descriptor"
-                | "[resource-drop]directory-entry-stream"
-                | "[method]descriptor.read-via-stream"
-                | "[method]descriptor.write-via-stream"
-                | "[method]descriptor.append-via-stream"
-                | "[method]descriptor.get-type"
-                | "[method]descriptor.stat"
-                | "[method]descriptor.stat-at"
-                | "[method]descriptor.open-at"
-                | "[method]descriptor.read"
-                | "[method]descriptor.write"
-                | "[method]descriptor.get-flags"
-                | "[method]descriptor.metadata-hash"
-                | "[method]descriptor.metadata-hash-at"
-                | "filesystem-error-code"
-        ),
+        // Components with mounted `files` fall back to Spin's FactorsExecutor in
+        // `spin-trigger-http`. When no files are mounted, `preopens::get-directories`
+        // returns empty so no valid descriptor exists; all `wasi:filesystem/types`
+        // imports are stubbed to return `bad-descriptor`.
+        "wasi:filesystem/types" => true,
         "wasi:filesystem/preopens" => name == "get-directories",
+        // Components with non-empty `allowed_outbound_hosts` fall back to Spin's
+        // FactorsExecutor in `spin-trigger-http`. When no outbound hosts are allowed,
+        // `register_sockets_denied` stubs `wasi:sockets/*` to return `access-denied`
+        // so Rust `wasm32-wasip2` components that transitively link `std::net` stay fast.
+        "wasi:sockets/network"
+        | "wasi:sockets/instance-network"
+        | "wasi:sockets/tcp"
+        | "wasi:sockets/tcp-create-socket"
+        | "wasi:sockets/udp"
+        | "wasi:sockets/udp-create-socket"
+        | "wasi:sockets/ip-name-lookup" => true,
         _ => false,
     }
 }

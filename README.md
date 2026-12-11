@@ -28,24 +28,26 @@ This fork includes `spin-fast-http`, a share-nothing per-core `SO_REUSEPORT` HTT
 
 All results below were measured on an 8-vCPU Linux host with **4 dedicated server vCPUs (`taskset -c 0-3`)** and **4 separate load-generator vCPUs (`taskset -c 4-7`)**, `oha -z 5s -c 64`, 100% HTTP 200.
 
-### Uniform Rust Todo App ([`benchmarks/todo-rust/`](./benchmarks/todo-rust/))
+### 1. Uniform Rust Todo App ([`benchmarks/todo-rust/`](./benchmarks/todo-rust/))
 
-Every runtime serves byte-for-byte identical responses from the same `shared-todo` crate. Run `./benchmarks/todo-rust/run.sh` to reproduce.
+Every runtime serves identical responses from the same `shared-todo` crate (`axum` + `sqlx` native baseline). Run `./benchmarks/todo-rust/run.sh` to reproduce.
 
-| Route | Native Rust (`ntex`) | Stock Spin | **Fast Spin (Mailbox v2)** | **Fast Spin (WASIp2)** | **Fast Spin (WASIp3)** |
+| Route | Native Rust (`axum`) | Stock Spin | **Fast Spin (Mailbox v2)** | **Fast Spin (WASIp2)** | **Fast Spin (WASIp3)** |
 |---|---:|---:|---:|---:|---:|
-| **`GET /`** *(SSR HTML, 4.3 KB)* | 304.4k req/s | 1.6k–34.2k | **239.7k–256.6k req/s** *(up to 164x Stock)* | **196.2k–246.8k req/s** *(up to 157x Stock)* | **68.7k–82.9k req/s** *(2.4x Stock)* |
-| **`GET /api/todos`** *(JSON, 1.3 KB)* | 375.1k req/s | 16.8k–33.4k | **263.6k–418.0k req/s** *(up to 1.11x `ntex`)* | **278.1k–315.6k req/s** *(12.6x Stock)* | **72.2k–88.4k req/s** *(2.6x Stock)* |
-| **`GET /assets/app.css`** *(CSS, 4.1 KB)* | 403.0k req/s | 1.6k–34.5k | **320.3k–394.9k req/s** *(0.98x `ntex`)* | **299.2k–364.5k req/s** *(up to 230x Stock)* | **78.3k–83.8k req/s** *(2.4x Stock)* |
-| **`GET /api/todos/db`** *(SQLite, 1.3 KB)* | 18.5k req/s *(p50: 3.20ms)* | 1.7k req/s *(p50: 41.8ms)* | **15.8k req/s** *(9.3x Stock)* | **17.3k req/s** *(10.3x Stock)* | **19.0k req/s** *(**11.3x Stock · 1.03x `ntex`**)* |
+| **`GET /`** *(SSR HTML, 4.3 KB)* | 240.6k req/s | 1.6k–34.2k | **256.6k req/s** *(**1.07x Axum**)* | **246.8k req/s** *(**1.03x Axum**)* | **90.5k req/s** *(2.6x Stock)* |
+| **`GET /api/todos`** *(JSON, 1.3 KB)* | 283.7k req/s | 16.8k–33.4k | **418.0k req/s** *(**1.47x Axum**)* | **315.6k req/s** *(**1.11x Axum**)* | **97.2k req/s** *(2.9x Stock)* |
+| **`GET /assets/app.css`** *(CSS, 4.1 KB)* | 319.8k req/s | 1.6k–34.5k | **394.9k req/s** *(**1.23x Axum**)* | **364.5k req/s** *(**1.14x Axum**)* | **102.7k req/s** *(3.0x Stock)* |
+| **`GET /api/todos/db`** *(SQLite, 1.3 KB)* | 21.0k req/s | 1.7k req/s | **15.8k req/s** *(9.3x Stock)* | **17.3k req/s** *(10.3x Stock)* | **19.0k req/s** *(**11.3x Stock**)* |
 
-### Shared Leptos SSR App (`GET /`, identical `compare_app`)
+### 2. Real-World Full Apps (`GET /`, Native `axum` Baseline)
 
-| Mode | Stock Spin | **Fast Spin** | Native Rust (`ntex` / `axum`) | vs Stock Spin | vs Native `ntex` |
+| App & ABI | Native Rust (`axum`) | Stock Spin | **Fast Spin** | vs Stock Spin | vs Native `axum` |
 |---|---:|---:|---:|---:|---:|
-| **Mailbox v2** | 1.5k req/s | **50.2k req/s** *(51.9k peak)* | 27.0k / 27.1k req/s | **33.2x** | **1.86x faster** |
-| **Standard WASIp3** | 16.1k req/s | **29.4k req/s** *(32.2k peak)* | 27.0k / 27.1k req/s | **1.83x** | **1.09x faster** |
-| **Standard WASIp2** | 5.6k req/s | **26.8k req/s** *(27.3k peak)* | 27.0k / 27.1k req/s | **4.77x** | **0.99x (parity)** |
+| **Leptos SSR — Mailbox v2** | 27.1k req/s | 1.5k req/s | **50.2k req/s** *(51.9k peak)* | **33.2x** | **1.85x faster** |
+| **Leptos SSR — WASIp3** | 27.1k req/s | 16.1k req/s | **29.4k req/s** *(32.2k peak)* | **1.83x** | **1.08x faster** |
+| **Leptos SSR — WASIp2** | 27.1k req/s | 5.6k req/s | **26.8k req/s** *(27.3k peak)* | **4.77x** | 0.99x *(parity)* |
+| **Laravel-WASI Inertia SSR — WASIp2** *(8.5 KB)* | 42.6k req/s | 1.42k req/s | **35.0k req/s** | **24.7x** | 0.82x |
+| **Laravel-WASI Inertia SSR — WASIp3** *(8.5 KB)* | 42.6k req/s | 9.6k req/s | **18.7k req/s** | **1.95x** | 0.44x |
 
 ## Getting started
 

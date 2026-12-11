@@ -22,7 +22,7 @@ if [ ! -x "$SPIN" ]; then
 fi
 
 echo "Building uniform Rust Todo benchmark apps..."
-(cd "$DIR/todo-ntex" && cargo build --release)
+(cd "$DIR/todo-axum" && cargo build --release)
 (cd "$DIR/todo-spin-p2" && cargo build --release --target wasm32-wasip2)
 (cd "$DIR/todo-spin-p3" && cargo build --release --target wasm32-wasip2)
 (cd "$DIR/todo-spin-sqlite" && cargo build --release --target wasm32-wasip2)
@@ -52,12 +52,12 @@ echo "=== Uniform Rust Todo Benchmark (SSR · JSON · Static Asset · SQLite) ==
 echo "Server CPUs: $SERVER_CPUS | Load CPUs: $LOAD_CPUS | oha -z $DURATION -c $CONNS"
 echo ""
 
-# 1. Native Rust ntex
-WORKERS=4 run_pin "$SERVER_CPUS" "$DIR/todo-ntex/target/release/todo-ntex" 127.0.0.1:39300 >"$LOG_DIR/bench_ntex.log" 2>&1 &
+# 1. Native Rust Axum
+WORKERS=4 run_pin "$SERVER_CPUS" "$DIR/todo-axum/target/release/todo-axum" 127.0.0.1:39300 >"$LOG_DIR/bench_axum.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 40); do curl -sf http://127.0.0.1:39300/ >/dev/null 2>&1 && break; sleep 0.2; done
 for p in "/" "/api/todos" "/assets/app.css" "/api/todos/db"; do
-  run_oha "Native ntex | $p" "http://127.0.0.1:39300${p}"
+  run_oha "Native Axum | $p" "http://127.0.0.1:39300${p}"
 done
 kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null || true
 

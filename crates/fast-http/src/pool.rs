@@ -95,8 +95,13 @@ impl CompiledComponent {
         let module = compile_or_load_cached(&engine, &analyzed.core_bytes, epoch_enabled)?;
 
         let mut linker = Linker::new(&engine);
-        register_imports(&mut linker, &analyzed.import_modules, effective_async)
-            .map_err(|e| anyhow::anyhow!("failed to register spin-fast-http host imports: {e}"))?;
+        register_imports(
+            &mut linker,
+            &module,
+            &analyzed.import_modules,
+            effective_async,
+        )
+        .map_err(|e| anyhow::anyhow!("failed to register spin-fast-http host imports: {e}"))?;
 
         if epoch_enabled {
             let eng = engine.clone();

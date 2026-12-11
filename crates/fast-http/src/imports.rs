@@ -471,6 +471,7 @@ fn mem_write_u8(caller: &mut Caller<'_, Host>, ptr: u32, val: u8) -> Result<()> 
 /// Registers all host imports required by `import_modules` into `linker`.
 pub fn register_imports(
     linker: &mut Linker<Host>,
+    wasm_module: &wasmtime::Module,
     import_modules: &BTreeSet<String>,
     needs_async: bool,
 ) -> Result<()> {
@@ -553,6 +554,130 @@ pub fn register_imports(
                 )?;
             }
             _ => {}
+        }
+    }
+    register_sockets_denied(linker, wasm_module)?;
+    register_fs_fallback_stubs(linker, wasm_module)?;
+    Ok(())
+}
+
+/// Registers any remaining `wasi:filesystem/types` imports not explicitly bound by
+/// `register_fs_types` when a component has no mounted `files`.
+///
+/// Because `preopens::get-directories` returns an empty list, no valid descriptor
+/// handle can exist; stubbing the remaining methods keeps Rust `wasm32-wasip2`
+/// binaries that link `std::fs` (e.g. `read-directory`, `unlink-file-at`) on
+/// `spin-fast-http`.
+fn register_fs_fallback_stubs(
+    linker: &mut Linker<Host>,
+    wasm_module: &wasmtime::Module,
+) -> Result<()> {
+    for import in wasm_module.imports() {
+        let Some(base) = strip_wasi_p2_version(import.module()) else {
+            continue;
+        };
+        if base != "wasi:filesystem/types" {
+            continue;
+        }
+        let fn_name = import.name();
+        if matches!(
+            fn_name,
+            "[resource-drop]descriptor"
+                | "[resource-drop]directory-entry-stream"
+                | "[method]descriptor.read-via-stream"
+                | "[method]descriptor.write-via-stream"
+                | "[method]descriptor.append-via-stream"
+                | "[method]descriptor.get-type"
+                | "[method]descriptor.stat"
+                | "[method]descriptor.stat-at"
+                | "[method]descriptor.open-at"
+                | "[method]descriptor.read"
+                | "[method]descriptor.write"
+                | "[method]descriptor.get-flags"
+                | "[method]descriptor.metadata-hash"
+                | "[method]descriptor.metadata-hash-at"
+                | "filesystem-error-code"
+        ) {
+            continue;
+        }
+        let wasmtime::ExternType::Func(func_ty) = import.ty() else {
+            continue;
+        };
+        let mod_name = import.module().to_owned();
+        let name_owned = fn_name.to_owned();
+        if name_owned.starts_with("[resource-drop]") {
+            linker.func_new(&mod_name, &name_owned, func_ty, |_, _, _| Ok(()))?;
+        } else {
+            linker.func_new(&mod_name, &name_owned, func_ty, |_, _, _| {
+                Err(wasmtime::format_err!(
+                    "wasi:filesystem descriptor unavailable (no mounted files)"
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Registers `wasi:sockets/*` imports for components with no `allowed_outbound_hosts`.
+///
+/// Components that allow outbound networking fall back to Spin's `FactorsExecutor`
+/// in `spin-trigger-http`. Stubbing `wasi:sockets/*` to return `error-code::access-denied`
+/// (`1` at offset 4 of `result<own<...>, error-code>`) keeps standard Rust `wasm32-wasip2`
+/// components (which transitively link `std::net` socket symbols) on `spin-fast-http`.
+fn register_sockets_denied(
+    linker: &mut Linker<Host>,
+    wasm_module: &wasmtime::Module,
+) -> Result<()> {
+    for import in wasm_module.imports() {
+        let Some(base) = strip_wasi_p2_version(import.module()) else {
+            continue;
+        };
+        if !matches!(
+            base,
+            "wasi:sockets/network"
+                | "wasi:sockets/instance-network"
+                | "wasi:sockets/tcp"
+                | "wasi:sockets/tcp-create-socket"
+                | "wasi:sockets/udp"
+                | "wasi:sockets/udp-create-socket"
+                | "wasi:sockets/ip-name-lookup"
+        ) {
+            continue;
+        }
+        let wasmtime::ExternType::Func(func_ty) = import.ty() else {
+            continue;
+        };
+        let mod_name = import.module().to_owned();
+        let fn_name = import.name().to_owned();
+        if fn_name == "instance-network" {
+            linker.func_new(&mod_name, &fn_name, func_ty, |_, _, results| {
+                if let Some(slot) = results.first_mut() {
+                    *slot = wasmtime::Val::I32(1);
+                }
+                Ok(())
+            })?;
+        } else if fn_name.starts_with("[resource-drop]") {
+            linker.func_new(&mod_name, &fn_name, func_ty, |_, _, _| Ok(()))?;
+        } else if matches!(
+            fn_name.as_str(),
+            "create-tcp-socket" | "create-udp-socket" | "resolve-addresses"
+        ) {
+            linker.func_new(&mod_name, &fn_name, func_ty, |mut c, params, _| {
+                if let Some(wasmtime::Val::I32(ret)) = params.last() {
+                    let ret = *ret as u32;
+                    // Canonical ABI for `result<own<...>, error-code>`:
+                    // discriminant 1 = Err at +0, `error-code::access-denied` = 1 at +4.
+                    mem_write_u8(&mut c, ret, 1)?;
+                    mem_write_u8(&mut c, ret + 4, 1)?;
+                }
+                Ok(())
+            })?;
+        } else {
+            linker.func_new(&mod_name, &fn_name, func_ty, |_, _, _| {
+                Err(wasmtime::format_err!(
+                    "wasi:sockets access denied (allowed_outbound_hosts is empty)"
+                ))
+            })?;
         }
     }
     Ok(())

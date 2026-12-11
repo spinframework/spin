@@ -12,4 +12,4 @@ INSERT INTO todos (id, title, completed, tag) VALUES
   (9, 'Run 4-vCPU pinned apples-to-apples Rust Todo benchmark', 0, 'bench'),
   (10, 'Evaluate fast-path SQLite support in spin-fast-http', 0, 'sqlite'),
   (11, 'Validate SpinKube containerd-shim-spin deployment', 0, 'k8s'),
-  (12, 'Publish benchmark results comparing Stock Spin, Fork & ntex', 0, 'release');
+  (12, 'Publish benchmark results comparing Stock Spin, Fork & Axum', 0, 'release');
