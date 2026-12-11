@@ -34,6 +34,21 @@ const TABLE_BASE: u32 = 100;
 
 const ERROR_INTERNAL: u8 = 38;
 
+/// Returns true for Spin-synthesized request headers that clients must not spoof.
+#[inline]
+pub(crate) fn is_spin_synthetic_header(name: &str) -> bool {
+    matches!(
+        name,
+        "spin-full-url"
+            | "spin-path-info"
+            | "spin-matched-route"
+            | "spin-component-route"
+            | "spin-raw-component-route"
+            | "spin-base-path"
+            | "spin-client-addr"
+    )
+}
+
 type HeaderPairs = Vec<(String, Vec<u8>)>;
 type OutboundOutcome = std::result::Result<(u16, HeaderPairs, Bytes), u8>;
 
@@ -276,7 +291,7 @@ impl Host {
                     if name == "host" && host_val.is_none() {
                         host_val = Some(String::from_utf8_lossy(&val).into_owned());
                     }
-                    if name != "connection" {
+                    if name != "connection" && !is_spin_synthetic_header(&name) {
                         pairs.push((name, val));
                     }
                 }

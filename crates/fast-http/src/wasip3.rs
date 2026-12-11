@@ -24,7 +24,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
-use crate::imports::SpinRouteMeta;
+use crate::imports::{SpinRouteMeta, is_spin_synthetic_header};
 use crate::mailbox::{push_status_line, push_u64_decimal};
 use crate::pool::{ComponentPoolConfig, RequestSlice};
 
@@ -253,6 +253,9 @@ pub async fn execute_wasip3(
             let value = line[colon + 1..].trim_ascii();
             if let (Ok(hn), Ok(hv)) = (HeaderName::from_bytes(name), HeaderValue::from_bytes(value))
             {
+                if is_spin_synthetic_header(hn.as_str()) {
+                    continue;
+                }
                 if hn == http::header::HOST && authority.is_none() {
                     authority = Authority::try_from(value).ok();
                 }
