@@ -306,11 +306,13 @@ fn is_supported_import(module: &str, name: &str) -> bool {
                 | "[method]descriptor.append-via-stream"
                 | "[method]descriptor.get-type"
                 | "[method]descriptor.stat"
+                | "[method]descriptor.stat-at"
                 | "[method]descriptor.open-at"
                 | "[method]descriptor.read"
                 | "[method]descriptor.write"
                 | "[method]descriptor.get-flags"
                 | "[method]descriptor.metadata-hash"
+                | "[method]descriptor.metadata-hash-at"
                 | "filesystem-error-code"
         ),
         "wasi:filesystem/preopens" => name == "get-directories",

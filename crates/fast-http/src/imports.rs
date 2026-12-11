@@ -2091,6 +2091,14 @@ fn register_fs_types(linker: &mut Linker<Host>, m: &str) -> Result<()> {
     )?;
     linker.func_wrap(
         m,
+        "[method]descriptor.stat-at",
+        |mut c: Caller<'_, Host>, _h: u32, _pf: u32, _pp: u32, _pl: u32, ret: u32| -> Result<()> {
+            mem_write_u8(&mut c, ret, 1)?;
+            mem_write_u8(&mut c, ret + 8, ERR_NO_ENTRY)
+        },
+    )?;
+    linker.func_wrap(
+        m,
         "[method]descriptor.open-at",
         |mut c: Caller<'_, Host>,
          _h: u32,
@@ -2109,6 +2117,14 @@ fn register_fs_types(linker: &mut Linker<Host>, m: &str) -> Result<()> {
         m,
         "[method]descriptor.metadata-hash",
         |mut c: Caller<'_, Host>, _h: u32, ret: u32| -> Result<()> {
+            mem_write_u8(&mut c, ret, 1)?;
+            mem_write_u8(&mut c, ret + 8, ERR_NO_ENTRY)
+        },
+    )?;
+    linker.func_wrap(
+        m,
+        "[method]descriptor.metadata-hash-at",
+        |mut c: Caller<'_, Host>, _h: u32, _pf: u32, _pp: u32, _pl: u32, ret: u32| -> Result<()> {
             mem_write_u8(&mut c, ret, 1)?;
             mem_write_u8(&mut c, ret + 8, ERR_NO_ENTRY)
         },
