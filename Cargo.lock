@@ -9603,6 +9603,7 @@ dependencies = [
  "bytes",
  "cbc",
  "getrandom 0.2.17",
+ "memchr",
  "reqwest 0.12.28",
  "ring",
  "sha2 0.10.9",

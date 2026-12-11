@@ -11,6 +11,7 @@ anyhow = { workspace = true }
 bytes = { workspace = true }
 cbc = { version = "0.1", features = ["std"] }
 getrandom = "0.2"
+memchr = "2"
 reqwest = { workspace = true }
 ring = "0.17"
 sha2 = { workspace = true }

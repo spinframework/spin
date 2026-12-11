@@ -406,15 +406,20 @@ impl LaravelMailbox {
             .ok_or_else(|| wasmtime::format_err!("laravel resp body out of bounds"))?;
 
         out.clear();
-        let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason(status));
+        out.reserve(64 + resp_headers.len() + resp_body.len());
+        push_status_line(out, status);
         let declared = append_headers(resp_headers, out)?;
         if method == b"HEAD" {
             if let Some(length) = declared {
-                let _ = write!(out, "content-length: {length}\r\n");
+                out.extend_from_slice(b"content-length: ");
+                push_u64_decimal(out, length);
+                out.extend_from_slice(b"\r\n");
             }
             out.extend_from_slice(b"\r\n");
         } else {
-            let _ = write!(out, "content-length: {}\r\n\r\n", resp_body.len());
+            out.extend_from_slice(b"content-length: ");
+            push_u64_decimal(out, resp_body.len() as u64);
+            out.extend_from_slice(b"\r\n\r\n");
             out.extend_from_slice(resp_body);
         }
         Ok(status)

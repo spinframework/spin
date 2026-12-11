@@ -1722,19 +1722,50 @@ fn register_io_poll(linker: &mut Linker<Host>, m: &str, needs_async: bool) -> Re
         linker.func_wrap(
             m,
             "[method]pollable.block",
-            |_: Caller<'_, Host>, _h: u32| {},
+            |c: Caller<'_, Host>, h: u32| {
+                if let Some(Resource::PollableTimer(deadline)) = c.data().table.get(h) {
+                    let now = Instant::now();
+                    if *deadline > now {
+                        std::thread::sleep((*deadline - now).min(Duration::from_secs(30)));
+                    }
+                }
+            },
         )?;
         linker.func_wrap(
             m,
             "poll",
-            |mut c: Caller<'_, Host>, _ptr: u32, len: u32, ret: u32| -> Result<()> {
-                let count = len.min(1);
-                let out_ptr = guest_alloc_sync(&mut c, count * 4, 4)?;
-                if count == 1 {
-                    mem_write_u32(&mut c, out_ptr, 0)?;
+            |mut c: Caller<'_, Host>, ptr: u32, len: u32, ret: u32| -> Result<()> {
+                let raw = mem_read_vec(&c, ptr, len.saturating_mul(4))?;
+                let mut earliest: Option<Instant> = None;
+                let mut ready: Vec<u32> = Vec::new();
+                let now = Instant::now();
+                for (i, ch) in raw.as_chunks::<4>().0.iter().enumerate() {
+                    let h = u32::from_le_bytes(*ch);
+                    match c.data().table.get(h) {
+                        Some(Resource::PollableTimer(d)) if *d > now => {
+                            earliest = Some(match earliest {
+                                Some(e) => e.min(*d),
+                                None => *d,
+                            });
+                        }
+                        _ => ready.push(i as u32),
+                    }
+                }
+                if ready.is_empty()
+                    && let Some(d) = earliest
+                {
+                    let now2 = Instant::now();
+                    if d > now2 {
+                        std::thread::sleep((d - now2).min(Duration::from_secs(30)));
+                    }
+                    ready.push(0);
+                }
+                let out_ptr = guest_alloc_sync(&mut c, (ready.len() as u32) * 4, 4)?;
+                for (j, idx) in ready.iter().enumerate() {
+                    mem_write_u32(&mut c, out_ptr + (j as u32) * 4, *idx)?;
                 }
                 mem_write_u32(&mut c, ret, out_ptr)?;
-                mem_write_u32(&mut c, ret + 4, count)
+                mem_write_u32(&mut c, ret + 4, ready.len() as u32)
             },
         )?;
     }

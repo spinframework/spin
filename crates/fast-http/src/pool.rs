@@ -66,10 +66,18 @@ impl CompiledComponent {
     /// Compiles (or loads from AOT `.cwasm` cache) an analyzed core module.
     pub fn compile(analyzed: &AnalyzedModule, cfg: ComponentPoolConfig) -> Result<Arc<Self>> {
         let epoch_enabled = cfg.request_timeout.is_some();
+        // Only enable Wasmtime async fibers when the module both imports poll/outbound HTTP
+        // AND is actually permitted to make outbound HTTP requests. When outbound hosts are
+        // empty, outbound HTTP is denied synchronously and we can use zero-fiber `TypedFunc::call`.
+        let effective_async = analyzed.needs_async && !cfg.allowed_outbound_hosts.is_empty();
+
         let mut wcfg = Config::new();
         wcfg.cranelift_opt_level(OptLevel::Speed);
         wcfg.wasm_simd(true);
         wcfg.wasm_relaxed_simd(true);
+        wcfg.parallel_compilation(true);
+        wcfg.memory_init_cow(true);
+        wcfg.debug_info(false);
         wcfg.epoch_interruption(epoch_enabled);
 
         let max_instances = u32::try_from(cfg.pool_capacity.max(64) * 8).unwrap_or(512);
@@ -77,7 +85,7 @@ impl CompiledComponent {
         pool.total_core_instances(max_instances)
             .total_memories(max_instances)
             .total_tables(max_instances * 2)
-            .total_stacks(max_instances)
+            .total_stacks(if effective_async { max_instances } else { 0 })
             .max_memory_size(cfg.max_memory_bytes)
             .linear_memory_keep_resident(2 * 1024 * 1024);
         wcfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
@@ -87,7 +95,7 @@ impl CompiledComponent {
         let module = compile_or_load_cached(&engine, &analyzed.core_bytes, epoch_enabled)?;
 
         let mut linker = Linker::new(&engine);
-        register_imports(&mut linker, &analyzed.import_modules, analyzed.needs_async)
+        register_imports(&mut linker, &analyzed.import_modules, effective_async)
             .map_err(|e| anyhow::anyhow!("failed to register spin-fast-http host imports: {e}"))?;
 
         if epoch_enabled {
@@ -108,7 +116,7 @@ impl CompiledComponent {
             module,
             linker,
             abi: analyzed.abi.clone(),
-            needs_async: analyzed.needs_async,
+            needs_async: effective_async,
             env: cfg.env,
             allowed_outbound_hosts: Arc::new(cfg.allowed_outbound_hosts),
             max_memory_bytes: cfg.max_memory_bytes,
@@ -137,6 +145,122 @@ pub struct GuestInstance {
     memory: Memory,
     handle: GuestHandle,
     uses: usize,
+}
+
+impl GuestInstance {
+    /// Synchronous zero-fiber execution path (used when `!compiled.needs_async`).
+    /// Never clones `SpinRouteMeta` on the `LeanMailbox` or `LaravelMailbox` fast paths!
+    #[inline]
+    pub fn execute_sync(
+        &mut self,
+        compiled: &CompiledComponent,
+        req: RequestSlice<'_>,
+        meta: &SpinRouteMeta,
+        client_addr: std::net::SocketAddr,
+        is_tls: bool,
+        out: &mut Vec<u8>,
+    ) -> (u16, bool) {
+        let RequestSlice {
+            method,
+            target,
+            raw_headers,
+            body,
+        } = req;
+        if compiled.epoch_enabled
+            && let Some(timeout) = compiled.request_timeout
+        {
+            let ticks = (timeout.as_millis() / EPOCH_TICK.as_millis()).max(1) as u64;
+            self.store.set_epoch_deadline(ticks);
+        }
+
+        self.uses += 1;
+
+        match &self.handle {
+            GuestHandle::Laravel(mb) => {
+                match mb.dispatch(
+                    &mut self.store,
+                    self.memory,
+                    method,
+                    target,
+                    raw_headers,
+                    body,
+                    is_tls,
+                    out,
+                ) {
+                    Ok(status) => (status, self.uses < compiled.max_reuse_count),
+                    Err(err) => {
+                        tracing::error!(?err, "spin-fast-http: laravel_mailbox guest error");
+                        write_simple_error(out, 500, b"Internal Server Error");
+                        (500, false)
+                    }
+                }
+            }
+            GuestHandle::Lean { handle, mailbox } => {
+                let placed = if let Some(mb) = *mailbox {
+                    let data = self.memory.data_mut(&mut self.store);
+                    mb.put_request(data, method, target, raw_headers, Some(body))
+                } else {
+                    Default::default()
+                };
+
+                if !(placed.direct && placed.headers && placed.body) {
+                    let mut m = meta.clone();
+                    m.client_addr = Some(client_addr);
+                    m.is_tls = is_tls;
+                    self.store
+                        .data_mut()
+                        .reset_for_request(method, target, raw_headers, body, m);
+                } else {
+                    let host = self.store.data_mut();
+                    host.resp_set = false;
+                    host.resp_finished = false;
+                }
+
+                if let Err(err) =
+                    handle.call(&mut self.store, (INCOMING_REQUEST, RESPONSE_OUTPARAM))
+                {
+                    tracing::error!(?err, "spin-fast-http: lean:mailbox guest error");
+                    write_simple_error(out, 500, b"Internal Server Error");
+                    return (500, false);
+                }
+
+                if let Some(mb) = *mailbox {
+                    let data = self.memory.data_mut(&mut self.store);
+                    match mb.write_reply(data, method, out) {
+                        Ok(true) => return (200, self.uses < compiled.max_reuse_count),
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::error!(?err, "spin-fast-http: invalid mailbox reply");
+                            write_simple_error(out, 500, b"Internal Server Error");
+                            return (500, false);
+                        }
+                    }
+                }
+
+                let status = self.store.data().format_response_into(method, out);
+                (status, self.uses < compiled.max_reuse_count)
+            }
+            GuestHandle::DirectWasi { handle } => {
+                let mut m = meta.clone();
+                m.client_addr = Some(client_addr);
+                m.is_tls = is_tls;
+                self.store
+                    .data_mut()
+                    .reset_for_request(method, target, raw_headers, body, m);
+
+                if let Err(err) =
+                    handle.call(&mut self.store, (INCOMING_REQUEST, RESPONSE_OUTPARAM))
+                {
+                    tracing::error!(?err, "spin-fast-http: direct wasi:http guest error");
+                    write_simple_error(out, 500, b"Internal Server Error");
+                    return (500, false);
+                }
+
+                let status = self.store.data().format_response_into(method, out);
+                (status, self.uses < compiled.max_reuse_count)
+            }
+        }
+    }
 }
 
 /// Share-nothing per-worker instance pool (`!Send` — zero mutexes or atomics on the hot path).
