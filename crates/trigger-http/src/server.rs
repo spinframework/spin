@@ -255,8 +255,16 @@ impl<F: RuntimeFactors> HttpServer<F> {
             };
             let _ = self.local_addr.set(actual_addr);
             self.print_startup_msgs_for_addr(scheme, actual_addr)?;
+            struct ShutdownGuard(tokio::sync::watch::Sender<bool>);
+            impl Drop for ShutdownGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.send(true);
+                }
+            }
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let _shutdown_guard = ShutdownGuard(shutdown_tx);
             tokio::task::spawn_blocking(move || {
-                fast_server.serve_blocking_with_first(first_listener)
+                fast_server.serve_blocking_with_first_and_shutdown(first_listener, shutdown_rx)
             })
             .await
             .context("spin-fast-http worker pool panicked")??;

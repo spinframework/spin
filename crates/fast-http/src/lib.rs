@@ -144,6 +144,21 @@ impl FastHttpServer {
         Ok((listener, addr))
     }
 
+    /// Runs the share-nothing per-core `SO_REUSEPORT` worker pool using a pre-bound listener
+    /// and exits cleanly when `shutdown` is signaled.
+    pub fn serve_blocking_with_first_and_shutdown(
+        self,
+        first_listener: std::net::TcpListener,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        http1::run_workers_with_first_and_shutdown(
+            first_listener,
+            self.threads,
+            self.shared,
+            shutdown,
+        )
+    }
+
     /// Runs the share-nothing per-core `SO_REUSEPORT` worker pool using a pre-bound listener.
     pub fn serve_blocking_with_first(self, first_listener: std::net::TcpListener) -> Result<()> {
         http1::run_workers_with_first(first_listener, self.threads, self.shared)

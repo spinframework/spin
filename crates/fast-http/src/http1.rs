@@ -189,11 +189,12 @@ pub fn bind_reuseport(addr: SocketAddr) -> Result<std::net::TcpListener> {
 }
 
 /// Spawns `threads` share-nothing single-threaded Tokio workers with `SO_REUSEPORT`
-/// starting from an already-bound first listener.
-pub fn run_workers_with_first(
+/// starting from an already-bound first listener, exiting cleanly when `shutdown` signals.
+pub fn run_workers_with_first_and_shutdown(
     first_listener: std::net::TcpListener,
     threads: usize,
     shared: Arc<SharedApp>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let threads = threads.max(1);
     let actual_addr = first_listener.local_addr()?;
@@ -206,6 +207,7 @@ pub fn run_workers_with_first(
             bind_reuseport(actual_addr)?
         };
         let shared = Arc::clone(&shared);
+        let shutdown = shutdown.clone();
         let h = std::thread::Builder::new()
             .name(format!("spin-fast-w{idx}"))
             .spawn(move || {
@@ -233,7 +235,7 @@ pub fn run_workers_with_first(
                                 .set(tick_state.coarse_secs.get().wrapping_add(1));
                         }
                     });
-                    accept_loop(listener, state).await;
+                    accept_loop(listener, state, shutdown).await;
                 }));
             })
             .context("failed to spawn worker thread")?;
@@ -246,20 +248,47 @@ pub fn run_workers_with_first(
     Ok(())
 }
 
+/// Spawns `threads` share-nothing single-threaded Tokio workers with `SO_REUSEPORT`
+/// starting from an already-bound first listener.
+pub fn run_workers_with_first(
+    first_listener: std::net::TcpListener,
+    threads: usize,
+    shared: Arc<SharedApp>,
+) -> Result<()> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    run_workers_with_first_and_shutdown(first_listener, threads, shared, rx)
+}
+
 /// Spawns `threads` share-nothing single-threaded Tokio workers with `SO_REUSEPORT`.
 pub fn run_workers(listen_addr: SocketAddr, threads: usize, shared: Arc<SharedApp>) -> Result<()> {
     let first_listener = bind_first_reuseport(listen_addr)?;
     run_workers_with_first(first_listener, threads, shared)
 }
 
-async fn accept_loop(listener: TcpListener, state: Rc<WorkerState>) {
+async fn accept_loop(
+    listener: TcpListener,
+    state: Rc<WorkerState>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
     loop {
-        let (stream, client_addr) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(err) => {
-                tracing::debug!(?err, "accept error");
+        if *shutdown.borrow() {
+            break;
+        }
+        let (stream, client_addr) = tokio::select! {
+            biased;
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    break;
+                }
                 continue;
             }
+            accepted = listener.accept() => match accepted {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::debug!(?err, "accept error");
+                    continue;
+                }
+            },
         };
         let _ = stream.set_nodelay(true);
         let state = Rc::clone(&state);
