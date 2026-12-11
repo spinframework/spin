@@ -9603,6 +9603,8 @@ dependencies = [
  "bytes",
  "cbc",
  "getrandom 0.2.17",
+ "http 1.5.0",
+ "http-body-util",
  "memchr",
  "reqwest 0.12.28",
  "ring",
@@ -9614,6 +9616,8 @@ dependencies = [
  "tracing",
  "wasmparser 0.263.0",
  "wasmtime",
+ "wasmtime-wasi",
+ "wasmtime-wasi-http",
 ]
 
 [[package]]
