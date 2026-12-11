@@ -1,10 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use futures::{future::FutureExt as _, stream::TryStreamExt as _};
+use moka::sync::Cache;
+pub use mysql_async::Conn as MysqlClient;
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::{FromValue, Queryable as _};
-use mysql_async::{Conn as MysqlClient, Opts, OptsBuilder, SslOpts, from_value_opt};
+use mysql_async::{Opts, OptsBuilder, SslOpts, from_value_opt};
 use spin_core::async_trait;
 use spin_world::spin::mysql::mysql as v3;
 use spin_world::v2::mysql::{self as v2};
@@ -14,11 +17,53 @@ use spin_world::v2::rdbms_types::{
 use tokio::sync::{Mutex, mpsc, oneshot};
 use url::Url;
 
+/// Per-DSN cache of `mysql_async::Pool` instances shared across requests.
+#[derive(Clone)]
+pub struct MysqlPoolCache {
+    pools: Arc<Cache<String, mysql_async::Pool>>,
+}
+
+impl Default for MysqlPoolCache {
+    fn default() -> Self {
+        Self {
+            pools: Arc::new(
+                Cache::builder()
+                    .max_capacity(64)
+                    .time_to_idle(Duration::from_secs(300))
+                    .build(),
+            ),
+        }
+    }
+}
+
+impl MysqlPoolCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn get_conn(&self, address: &str) -> Result<MysqlClient> {
+        let pool = self
+            .pools
+            .try_get_with(address.to_owned(), || {
+                build_opts(address).map(mysql_async::Pool::new)
+            })
+            .map_err(|e| anyhow!("{e}"))?;
+        pool.get_conn().await.map_err(|e| anyhow!(e))
+    }
+}
+
 #[async_trait]
 pub trait Client: Send + Sync + 'static {
     async fn build_client(address: &str) -> Result<Self>
     where
         Self: Sized;
+
+    async fn build_client_pooled(address: &str, _pools: &MysqlPoolCache) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        Self::build_client(address).await
+    }
 
     async fn execute(
         &mut self,
@@ -61,6 +106,13 @@ impl Client for MysqlClient {
         let connection_pool = mysql_async::Pool::new(opts);
 
         connection_pool.get_conn().await.map_err(|e| anyhow!(e))
+    }
+
+    async fn build_client_pooled(address: &str, pools: &MysqlPoolCache) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        pools.get_conn(address).await
     }
 
     async fn execute(

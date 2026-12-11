@@ -9380,6 +9380,7 @@ version = "4.4.0-pre0"
 dependencies = [
  "anyhow",
  "futures",
+ "moka",
  "mysql_async",
  "opentelemetry-semantic-conventions",
  "serde",
@@ -9476,6 +9477,7 @@ name = "spin-factor-outbound-redis"
 version = "4.4.0-pre0"
 dependencies = [
  "anyhow",
+ "moka",
  "opentelemetry-semantic-conventions",
  "redis",
  "serde",
@@ -9614,6 +9616,11 @@ dependencies = [
  "sha2 0.10.9",
  "socket2 0.5.10",
  "spin-factor-key-value",
+ "spin-factor-outbound-http",
+ "spin-factor-outbound-mysql",
+ "spin-factor-outbound-networking",
+ "spin-factor-outbound-pg",
+ "spin-factor-outbound-redis",
  "spin-factor-sqlite",
  "spin-factor-variables",
  "spin-http-routes",
@@ -10131,7 +10138,10 @@ dependencies = [
  "spin-factor-key-value",
  "spin-factor-otel",
  "spin-factor-outbound-http",
+ "spin-factor-outbound-mysql",
  "spin-factor-outbound-networking",
+ "spin-factor-outbound-pg",
+ "spin-factor-outbound-redis",
  "spin-factor-sqlite",
  "spin-factor-variables",
  "spin-factor-wasi",

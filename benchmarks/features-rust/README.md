@@ -40,3 +40,14 @@ Same harness (4 server vCPUs `0-3` vs 4 load-gen vCPUs `4-7`, `oha -z 5s -c 64`,
 | **Variables** (`GET /variables`) | 303.2k req/s | 12.5k req/s *(fallback)* | **75.2k req/s** *(fast WASIp3)* | **6.0x** | **0.80ms / 1.95ms** *(was 42.8ms p99)* |
 | **Key-Value** (`GET /kv`) | 74.7k req/s | 10.8k req/s *(fallback)* | **32.4k req/s** *(fast WASIp3 + WAL readers)* | **3.0x** | **1.74ms / 6.02ms** *(was 42.5ms p99)* |
 | **SQLite** (`GET /sqlite`) | 41.7k req/s | 14.6k req/s *(fast WASIp3)* | **15.9k req/s** *(fast WASIp3 + WAL/mmap)* | **1.09x** *(10.1x Stock)* | **3.64ms / 11.20ms** |
+
+## Batch 2 Results (Before vs After — PostgreSQL, MySQL, Outbound Redis, Outbound HTTP)
+
+Same harness (4 server vCPUs `0-3` vs 4 load-gen vCPUs `4-7`, `oha -z 5s -c 64`, 100% HTTP 200):
+
+| Feature / Route | Native Rust (`axum`) | Phase 0 Fast Spin (Before) | Batch 2 Fast Spin (After) | Speedup vs Before | Latency (p50 / p99) |
+|---|---:|---:|---:|---:|---:|
+| **PostgreSQL** (`GET /pg`) | 26.7k req/s | 1.92k req/s *(fallback)* | **7.39k req/s** *(fast WASIp3)* | **3.85x** *(4.3x Stock)* | **8.09ms / 18.90ms** *(was 42.0ms p50)* |
+| **MySQL** (`GET /mysql`) | 19.8k req/s | 244 req/s *(fallback, no pooling)* | **6.63k req/s** *(fast WASIp3 + pool)* | **27.2x** *(24.2x Stock)* | **8.47ms / 27.41ms** *(was 84.0ms p99)* |
+| **Outbound Redis** (`GET /redis`) | 122.2k req/s | 1.66k req/s *(fallback, no pooling)* | **35.3k req/s** *(fast WASIp3 + mux)* | **21.3x** *(21.3x Stock)* | **1.68ms / 4.39ms** *(was 42.0ms p50)* |
+| **Outbound HTTP** (`GET /outbound-http`) | 85.1k req/s | 1.70k req/s *(fallback)* | **18.4k req/s** *(fast WASIp3)* | **10.8x** *(11.2x Stock)* | **3.10ms / 10.37ms** *(was 41.1ms p50)* |

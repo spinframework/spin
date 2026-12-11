@@ -2,11 +2,17 @@ mod allowed_hosts;
 mod host;
 pub mod runtime_config;
 
-use host::InstanceState;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use host::InstanceState;
+use moka::sync::Cache;
+use redis::aio::MultiplexedConnection;
 use runtime_config::RuntimeConfig;
 use spin_factor_otel::OtelFactorState;
 use spin_factor_outbound_networking::{
     ConnectionSemaphore, OutboundNetworkingFactor, build_connection_semaphore,
+    config::{allowed_hosts::OutboundAllowedHosts, blocked_networks::BlockedNetworks},
 };
 use spin_factors::{
     ConfigureAppContext, Factor, FactorData, PrepareContext, RuntimeFactors, SelfInstanceBuilder,
@@ -28,9 +34,77 @@ impl OutboundRedisFactor {
     }
 }
 
+/// Per-`(component_id, address)` cache of `MultiplexedConnection` handles.
+///
+/// `MultiplexedConnection` is `Clone` and pipelines commands over one async TCP
+/// socket, avoiding a full TCP + AUTH handshake on every `open()` call.
+#[derive(Clone)]
+pub struct RedisConnectionCache {
+    conns: Arc<Cache<(String, String), MultiplexedConnection>>,
+}
+
+impl Default for RedisConnectionCache {
+    fn default() -> Self {
+        Self {
+            conns: Arc::new(
+                Cache::builder()
+                    .max_capacity(64)
+                    .time_to_idle(Duration::from_secs(300))
+                    .build(),
+            ),
+        }
+    }
+}
+
+impl RedisConnectionCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, component_id: &str, address: &str) -> Option<MultiplexedConnection> {
+        self.conns
+            .get(&(component_id.to_owned(), address.to_owned()))
+    }
+
+    pub fn insert(&self, component_id: &str, address: &str, conn: MultiplexedConnection) {
+        self.conns
+            .insert((component_id.to_owned(), address.to_owned()), conn);
+    }
+
+    pub fn invalidate(&self, component_id: &str, address: &str) {
+        self.conns
+            .invalidate(&(component_id.to_owned(), address.to_owned()));
+    }
+}
+
+#[derive(Clone)]
 pub struct AppState {
     /// Semaphore to limit concurrent outbound Redis connections.
     pub semaphore: ConnectionSemaphore,
+    /// Shared per-`(component_id, address)` multiplexed connection cache.
+    pub connection_cache: RedisConnectionCache,
+}
+
+impl AppState {
+    /// Build a standalone Redis [`InstanceState`] outside `FactorsExecutor`
+    /// (used by `spin-fast-http` to preserve identical allowlist, blocked-networks,
+    /// pooling, and semaphore semantics).
+    pub fn build_instance_state(
+        &self,
+        component_id: &str,
+        allowed_hosts: OutboundAllowedHosts,
+        blocked_networks: BlockedNetworks,
+    ) -> InstanceState {
+        InstanceState {
+            component_id: component_id.to_owned(),
+            allowed_host_checker: AllowedHostChecker::new(allowed_hosts),
+            blocked_networks,
+            connections: spin_resource_table::Table::new(1024),
+            connection_cache: self.connection_cache.clone(),
+            semaphore: self.semaphore.clone(),
+            otel: OtelFactorState::default(),
+        }
+    }
 }
 
 impl Factor for OutboundRedisFactor {
@@ -59,6 +133,7 @@ impl Factor for OutboundRedisFactor {
                 config.max_connections,
                 config.wait_timeout,
             ),
+            connection_cache: RedisConnectionCache::new(),
         })
     }
 
@@ -66,13 +141,18 @@ impl Factor for OutboundRedisFactor {
         &self,
         mut ctx: PrepareContext<T, Self>,
     ) -> anyhow::Result<Self::InstanceBuilder> {
+        let component_id = ctx.app_component().id().to_owned();
         let otel = OtelFactorState::from_prepare_context(&mut ctx)?;
         let outbound_networking = ctx.instance_builder::<OutboundNetworkingFactor>()?;
+        let allowed_hosts = outbound_networking.allowed_hosts();
+        let blocked_networks = outbound_networking.blocked_networks();
 
         Ok(InstanceState {
-            allowed_host_checker: AllowedHostChecker::new(outbound_networking.allowed_hosts()),
-            blocked_networks: outbound_networking.blocked_networks(),
+            component_id,
+            allowed_host_checker: AllowedHostChecker::new(allowed_hosts),
+            blocked_networks,
             connections: spin_resource_table::Table::new(1024),
+            connection_cache: ctx.app_state().connection_cache.clone(),
             semaphore: ctx.app_state().semaphore.clone(),
             otel,
         })

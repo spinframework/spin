@@ -4,7 +4,7 @@ pub mod runtime_config;
 
 use std::sync::Arc;
 
-use client::Client;
+use client::{Client, MysqlPoolCache};
 use mysql_async::Conn as MysqlClient;
 use runtime_config::RuntimeConfig;
 use spin_factor_otel::OtelFactorState;
@@ -22,9 +22,31 @@ pub struct OutboundMysqlFactor<C = MysqlClient> {
     _phantom: std::marker::PhantomData<C>,
 }
 
+#[derive(Clone)]
 pub struct AppState {
     /// Semaphore to limit concurrent outbound MySQL connections.
     pub semaphore: ConnectionSemaphore,
+    /// Shared per-DSN `mysql_async::Pool` cache so `open()` reuses warm connections.
+    pub pools: MysqlPoolCache,
+}
+
+impl AppState {
+    /// Build a standalone MySQL [`InstanceState`] outside `FactorsExecutor`
+    /// (used by `spin-fast-http` to preserve identical allowlist, pooling, and semaphore semantics).
+    pub fn build_instance_state(
+        &self,
+        allowed_hosts: OutboundAllowedHosts,
+    ) -> InstanceState<MysqlClient> {
+        InstanceState {
+            inner: Arc::new(Mutex::new(InstanceStateInner {
+                allowed_hosts,
+                connections: Default::default(),
+                pools: self.pools.clone(),
+                otel: OtelFactorState::default(),
+            })),
+            semaphore: self.semaphore.clone(),
+        }
+    }
 }
 
 impl<C: Send + Sync + Client + 'static> Factor for OutboundMysqlFactor<C> {
@@ -53,6 +75,7 @@ impl<C: Send + Sync + Client + 'static> Factor for OutboundMysqlFactor<C> {
                 config.max_connections,
                 config.wait_timeout,
             ),
+            pools: MysqlPoolCache::new(),
         })
     }
 
@@ -69,6 +92,7 @@ impl<C: Send + Sync + Client + 'static> Factor for OutboundMysqlFactor<C> {
             inner: Arc::new(Mutex::new(InstanceStateInner {
                 allowed_hosts,
                 connections: Default::default(),
+                pools: ctx.app_state().pools.clone(),
                 otel,
             })),
             semaphore: ctx.app_state().semaphore.clone(),
@@ -93,10 +117,11 @@ impl<C> OutboundMysqlFactor<C> {
 pub struct InstanceStateInner<C> {
     allowed_hosts: OutboundAllowedHosts,
     connections: spin_resource_table::Table<(Arc<Mutex<C>>, ConnectionPermit)>,
+    pools: MysqlPoolCache,
     otel: OtelFactorState,
 }
 
-pub struct InstanceState<C> {
+pub struct InstanceState<C = MysqlClient> {
     pub(crate) inner: Arc<Mutex<InstanceStateInner<C>>>,
     pub semaphore: ConnectionSemaphore,
 }

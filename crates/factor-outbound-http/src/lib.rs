@@ -151,6 +151,18 @@ impl InstanceState {
         self.hooks.request_interceptor = Some(Arc::new(interceptor));
         Ok(())
     }
+
+    /// Borrow a [`wasmtime_wasi_http::WasiHttpCtxView`] backed by Spin's outbound HTTP hooks.
+    pub fn wasi_http_ctx_view<'a>(
+        &'a mut self,
+        table: &'a mut wasmtime::component::ResourceTable,
+    ) -> wasmtime_wasi_http::WasiHttpCtxView<'a> {
+        wasmtime_wasi_http::WasiHttpCtxView {
+            ctx: &mut self.wasi_http_ctx,
+            table,
+            hooks: &mut self.hooks,
+        }
+    }
 }
 
 impl SelfInstanceBuilder for InstanceState {}
@@ -205,6 +217,7 @@ impl std::fmt::Display for SelfRequestOrigin {
     }
 }
 
+#[derive(Clone)]
 pub struct AppState {
     // Connection pooling clients for `wasi:http/outgoing-handler` interface
     wasi_http_clients: wasi::HttpClients,
@@ -214,6 +227,37 @@ pub struct AppState {
     tcp_nodelay: bool,
     /// Semaphore to limit concurrent outbound connections.
     semaphore: ConnectionSemaphore,
+}
+
+impl AppState {
+    /// Build a standalone Outbound HTTP [`InstanceState`] outside `FactorsExecutor`
+    /// (used by `spin-fast-http` to preserve identical allowlist, blocked-networks,
+    /// TLS, pooling, semaphore, and interceptor semantics).
+    pub fn build_instance_state(
+        &self,
+        allowed_hosts: OutboundAllowedHosts,
+        blocked_networks: BlockedNetworks,
+        component_tls_configs: ComponentTlsClientConfigs,
+        self_request_origin: Option<SelfRequestOrigin>,
+        request_interceptor: Option<Arc<dyn OutboundHttpInterceptor>>,
+    ) -> InstanceState {
+        InstanceState {
+            wasi_http_ctx: WasiHttpCtx::new(),
+            hooks: InstanceHttpHooks {
+                allowed_hosts,
+                blocked_networks,
+                component_tls_configs,
+                tcp_nodelay: self.tcp_nodelay,
+                self_request_origin,
+                request_interceptor,
+                spin_http_client: None,
+                wasi_http_clients: self.wasi_http_clients.clone(),
+                connection_pooling_enabled: self.connection_pooling_enabled,
+                semaphore: self.semaphore.clone(),
+                otel: OtelFactorState::default(),
+            },
+        }
+    }
 }
 
 /// Removes IPs in the given [`BlockedNetworks`].

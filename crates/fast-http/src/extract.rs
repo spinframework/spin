@@ -421,6 +421,10 @@ pub struct FastFactorFlags {
     pub sqlite: bool,
     pub variables: bool,
     pub key_value: bool,
+    pub outbound_pg: bool,
+    pub outbound_mysql: bool,
+    pub outbound_redis: bool,
+    pub outbound_http: bool,
 }
 
 /// Same as [`is_eligible_wasip3_component`], optionally permitting Spin SQLite imports
@@ -490,11 +494,11 @@ pub fn is_eligible_wasip3_component_with_factors(
 fn is_supported_wasip3_component_import(name: &str, factors: FastFactorFlags) -> bool {
     // Allow standard WASI Preview 2 and Preview 3 interfaces provided by
     // `wasmtime_wasi::{p2, p3}` and `wasmtime_wasi_http::p3`.
-    // Reject outbound HTTP client (`wasi:http/client@0.3.*`,
-    // `wasi:http/outgoing-handler@0.2.*`) so Spin's `OutboundHttpFactor`
-    // host allowlist stays enforced on stock Spin.
+    // Allow outbound HTTP client (`wasi:http/client@0.3.*`,
+    // `wasi:http/outgoing-handler@0.2.*`) only when Spin's `OutboundHttpFactor`
+    // hooks (allowlist, blocked networks, TLS, pooling, semaphore) are wired.
     if name.starts_with("wasi:http/client@") || name.starts_with("wasi:http/outgoing-handler@") {
-        return false;
+        return factors.outbound_http;
     }
     if factors.sqlite
         && (name == "fermyon:spin/sqlite"
@@ -518,6 +522,28 @@ fn is_supported_wasip3_component_import(name: &str, factors: FastFactorFlags) ->
             || name.starts_with("wasi:keyvalue/store@")
             || name.starts_with("wasi:keyvalue/batch@")
             || name.starts_with("wasi:keyvalue/atomics@"))
+    {
+        return true;
+    }
+    if factors.outbound_pg
+        && (name == "fermyon:spin/postgres"
+            || name == "fermyon:spin/postgres@2.0.0"
+            || name.starts_with("spin:postgres/postgres@3.")
+            || name.starts_with("spin:postgres/postgres@4."))
+    {
+        return true;
+    }
+    if factors.outbound_mysql
+        && (name == "fermyon:spin/mysql"
+            || name == "fermyon:spin/mysql@2.0.0"
+            || name.starts_with("spin:mysql/mysql@3."))
+    {
+        return true;
+    }
+    if factors.outbound_redis
+        && (name == "fermyon:spin/redis"
+            || name == "fermyon:spin/redis@2.0.0"
+            || name.starts_with("spin:redis/redis@3."))
     {
         return true;
     }
@@ -575,7 +601,51 @@ mod tests {
             sqlite: true,
             variables: true,
             key_value: true,
+            outbound_pg: true,
+            outbound_mysql: true,
+            outbound_redis: true,
+            outbound_http: true,
         };
+        assert!(!is_supported_wasip3_component_import(
+            "spin:postgres/postgres@4.2.0",
+            none
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "spin:postgres/postgres@4.2.0",
+            all
+        ));
+        assert!(!is_supported_wasip3_component_import(
+            "spin:mysql/mysql@3.1.0",
+            none
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "spin:mysql/mysql@3.1.0",
+            all
+        ));
+        assert!(!is_supported_wasip3_component_import(
+            "spin:redis/redis@3.0.0",
+            none
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "spin:redis/redis@3.0.0",
+            all
+        ));
+        assert!(!is_supported_wasip3_component_import(
+            "wasi:http/client@0.3.0-rc-2026-03-15",
+            none
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "wasi:http/client@0.3.0-rc-2026-03-15",
+            all
+        ));
+        assert!(!is_supported_wasip3_component_import(
+            "wasi:http/outgoing-handler@0.2.3",
+            none
+        ));
+        assert!(is_supported_wasip3_component_import(
+            "wasi:http/outgoing-handler@0.2.3",
+            all
+        ));
         assert!(!is_supported_wasip3_component_import(
             "spin:sqlite/sqlite@3.1.0",
             none
@@ -621,7 +691,7 @@ mod tests {
             all
         ));
         assert!(!is_supported_wasip3_component_import(
-            "wasi:http/client@0.3.0",
+            "fermyon:spin/llm@2.0.0",
             all
         ));
     }

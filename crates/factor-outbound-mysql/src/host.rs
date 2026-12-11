@@ -38,14 +38,16 @@ impl<C: Client> InstanceStateInner<C> {
             traces::mark_as_error(&err, Some(Blame::Guest));
             return Err(err);
         }
-        let client = C::build_client(address).await.map_err(|e| {
-            // The guest supplies the address and credentials; connection
-            // failures (wrong password, TLS error, unreachable host, etc.)
-            // are the guest's problem.
-            let err = v2::Error::ConnectionFailed(format!("{e:?}"));
-            traces::mark_as_error(&err, Some(Blame::Guest));
-            err
-        })?;
+        let client = C::build_client_pooled(address, &self.pools)
+            .await
+            .map_err(|e| {
+                // The guest supplies the address and credentials; connection
+                // failures (wrong password, TLS error, unreachable host, etc.)
+                // are the guest's problem.
+                let err = v2::Error::ConnectionFailed(format!("{e:?}"));
+                traces::mark_as_error(&err, Some(Blame::Guest));
+                err
+            })?;
         self.connections
             .push((Arc::new(Mutex::new(client)), permit))
             .map_err(|_| {

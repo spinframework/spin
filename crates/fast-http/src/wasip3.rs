@@ -41,6 +41,18 @@ pub struct FastFactorStates {
     pub sqlite: Option<spin_factor_sqlite::AppState>,
     pub variables: Option<spin_factor_variables::AppState>,
     pub key_value: Option<spin_factor_key_value::AppState>,
+    pub outbound_networking: Option<spin_factor_outbound_networking::AppState>,
+    pub outbound_pg: Option<
+        spin_factor_outbound_pg::AppState<
+            spin_factor_outbound_pg::client::PooledTokioClientFactory,
+        >,
+    >,
+    pub outbound_mysql: Option<spin_factor_outbound_mysql::AppState>,
+    pub outbound_redis: Option<spin_factor_outbound_redis::AppState>,
+    pub outbound_http: Option<spin_factor_outbound_http::AppState>,
+    pub outbound_http_self_origin: Option<spin_factor_outbound_http::SelfRequestOrigin>,
+    pub outbound_http_interceptor:
+        Option<Arc<dyn spin_factor_outbound_http::intercept::OutboundHttpInterceptor>>,
 }
 
 pub struct P3Host {
@@ -50,6 +62,14 @@ pub struct P3Host {
     sqlite: Option<spin_factor_sqlite::InstanceState>,
     variables: Option<spin_factor_variables::InstanceState>,
     key_value: Option<spin_factor_key_value::KeyValueDispatch>,
+    outbound_pg: Option<
+        spin_factor_outbound_pg::InstanceState<
+            spin_factor_outbound_pg::client::PooledTokioClientFactory,
+        >,
+    >,
+    outbound_mysql: Option<spin_factor_outbound_mysql::InstanceState>,
+    outbound_redis: Option<spin_factor_outbound_redis::InstanceState>,
+    outbound_http: Option<spin_factor_outbound_http::InstanceState>,
 }
 
 impl P3Host {
@@ -58,6 +78,79 @@ impl P3Host {
         for (k, v) in env {
             builder.env(k, v);
         }
+        let net = factors
+            .outbound_networking
+            .as_ref()
+            .zip(factors.variables.as_ref())
+            .and_then(|(net, vars)| {
+                net.build_component_networking_state(
+                    component_id,
+                    vars.expression_resolver().clone(),
+                )
+            });
+        if let Some(n) = &net {
+            let allow_tcp_udp = !n.allowed_hosts.is_empty();
+            builder.allow_tcp(allow_tcp_udp);
+            builder.allow_udp(allow_tcp_udp);
+            let allowed_hosts = n.allowed_hosts.clone();
+            let blocked_networks = n.blocked_networks.clone();
+            builder.socket_addr_check(move |addr, addr_use| {
+                let allowed_hosts = allowed_hosts.clone();
+                let blocked_networks = blocked_networks.clone();
+                Box::pin(async move {
+                    match addr_use {
+                        wasmtime_wasi::sockets::SocketAddrUse::TcpListen
+                        | wasmtime_wasi::sockets::SocketAddrUse::TcpAccept
+                        | wasmtime_wasi::sockets::SocketAddrUse::UdpReceive => false,
+                        wasmtime_wasi::sockets::SocketAddrUse::TcpBind
+                        | wasmtime_wasi::sockets::SocketAddrUse::TcpConnect
+                        | wasmtime_wasi::sockets::SocketAddrUse::UdpBind
+                        | wasmtime_wasi::sockets::SocketAddrUse::UdpSend => {
+                            spin_factor_outbound_networking::check_socket_addr_use(
+                                allowed_hosts,
+                                blocked_networks,
+                                addr,
+                                addr_use,
+                            )
+                            .await
+                            .is_ok()
+                        }
+                    }
+                })
+            });
+        }
+        let outbound_pg = net.as_ref().and_then(|n| {
+            factors
+                .outbound_pg
+                .as_ref()
+                .and_then(|pg| pg.build_instance_state(component_id, n.allowed_hosts.clone()))
+        });
+        let outbound_mysql = net.as_ref().and_then(|n| {
+            factors
+                .outbound_mysql
+                .as_ref()
+                .map(|my| my.build_instance_state(n.allowed_hosts.clone()))
+        });
+        let outbound_redis = net.as_ref().and_then(|n| {
+            factors.outbound_redis.as_ref().map(|r| {
+                r.build_instance_state(
+                    component_id,
+                    n.allowed_hosts.clone(),
+                    n.blocked_networks.clone(),
+                )
+            })
+        });
+        let outbound_http = net.as_ref().and_then(|n| {
+            factors.outbound_http.as_ref().map(|h| {
+                h.build_instance_state(
+                    n.allowed_hosts.clone(),
+                    n.blocked_networks.clone(),
+                    n.component_tls_configs.clone(),
+                    factors.outbound_http_self_origin.clone(),
+                    factors.outbound_http_interceptor.clone(),
+                )
+            })
+        });
         Self {
             table: ResourceTable::new(),
             wasi: builder.build(),
@@ -74,6 +167,10 @@ impl P3Host {
                 .key_value
                 .as_ref()
                 .map(|s| s.build_instance_state(component_id)),
+            outbound_pg,
+            outbound_mysql,
+            outbound_redis,
+            outbound_http,
         }
     }
 }
@@ -89,6 +186,9 @@ impl WasiView for P3Host {
 
 impl WasiHttpView for P3Host {
     fn http(&mut self) -> WasiHttpCtxView<'_> {
+        if let Some(outbound) = self.outbound_http.as_mut() {
+            return outbound.wasi_http_ctx_view(&mut self.table);
+        }
         WasiHttpCtxView {
             ctx: &mut self.http,
             table: &mut self.table,
@@ -661,6 +761,99 @@ pub fn compile_wasip3_with_factors(
                 .expect("key_value state initialized")
         })
         .map_err(|e| anyhow!("wasip3 linker wasi:keyvalue/atomics: {e:?}"))?;
+    }
+
+    let has_networking = factors.outbound_networking.is_some() && factors.variables.is_some();
+
+    if has_networking && factors.outbound_pg.is_some() {
+        type PgData = spin_factor_outbound_pg::PgFactorData<
+            spin_factor_outbound_pg::client::PooledTokioClientFactory,
+        >;
+        spin_world::v1::postgres::add_to_linker::<P3Host, PgData>(&mut linker, |host| {
+            host.outbound_pg.as_mut().expect("pg state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker pg v1: {e:?}"))?;
+        spin_world::v2::postgres::add_to_linker::<P3Host, PgData>(&mut linker, |host| {
+            host.outbound_pg.as_mut().expect("pg state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker pg v2: {e:?}"))?;
+        spin_world::spin::postgres3_0_0::postgres::add_to_linker::<P3Host, PgData>(
+            &mut linker,
+            |host| host.outbound_pg.as_mut().expect("pg state initialized"),
+        )
+        .map_err(|e| anyhow!("wasip3 linker pg v3: {e:?}"))?;
+        spin_world::spin::postgres4_2_0::postgres::add_to_linker::<P3Host, PgData>(
+            &mut linker,
+            |host| host.outbound_pg.as_mut().expect("pg state initialized"),
+        )
+        .map_err(|e| anyhow!("wasip3 linker pg v4: {e:?}"))?;
+    }
+
+    if has_networking && factors.outbound_mysql.is_some() {
+        type MysqlData = spin_factor_outbound_mysql::MysqlFactorData<
+            spin_factor_outbound_mysql::client::MysqlClient,
+        >;
+        spin_world::v1::mysql::add_to_linker::<P3Host, MysqlData>(&mut linker, |host| {
+            host.outbound_mysql
+                .as_mut()
+                .expect("mysql state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker mysql v1: {e:?}"))?;
+        spin_world::v2::mysql::add_to_linker::<P3Host, MysqlData>(&mut linker, |host| {
+            host.outbound_mysql
+                .as_mut()
+                .expect("mysql state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker mysql v2: {e:?}"))?;
+        spin_world::spin::mysql::mysql::add_to_linker::<P3Host, MysqlData>(&mut linker, |host| {
+            host.outbound_mysql
+                .as_mut()
+                .expect("mysql state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker mysql v3: {e:?}"))?;
+    }
+
+    if has_networking && factors.outbound_redis.is_some() {
+        spin_world::v1::redis::add_to_linker::<P3Host, spin_factor_outbound_redis::RedisFactorData>(
+            &mut linker,
+            |host| {
+                host.outbound_redis
+                    .as_mut()
+                    .expect("redis state initialized")
+            },
+        )
+        .map_err(|e| anyhow!("wasip3 linker redis v1: {e:?}"))?;
+        spin_world::v2::redis::add_to_linker::<P3Host, spin_factor_outbound_redis::RedisFactorData>(
+            &mut linker,
+            |host| {
+                host.outbound_redis
+                    .as_mut()
+                    .expect("redis state initialized")
+            },
+        )
+        .map_err(|e| anyhow!("wasip3 linker redis v2: {e:?}"))?;
+        spin_world::spin::redis::redis::add_to_linker::<
+            P3Host,
+            spin_factor_outbound_redis::RedisFactorData,
+        >(&mut linker, |host| {
+            host.outbound_redis
+                .as_mut()
+                .expect("redis state initialized")
+        })
+        .map_err(|e| anyhow!("wasip3 linker redis v3: {e:?}"))?;
+    }
+
+    if has_networking && factors.outbound_http.is_some() {
+        wasmtime_wasi_http::p2::bindings::http::outgoing_handler::add_to_linker::<
+            P3Host,
+            wasmtime_wasi_http::WasiHttp,
+        >(&mut linker, |host| host.http())
+        .map_err(|e| anyhow!("wasip3 linker http p2 outgoing-handler: {e:?}"))?;
+        wasmtime_wasi_http::p2::bindings::http::types::add_to_linker::<
+            P3Host,
+            wasmtime_wasi_http::WasiHttp,
+        >(&mut linker, &Default::default(), |host| host.http())
+        .map_err(|e| anyhow!("wasip3 linker http p2 types: {e:?}"))?;
     }
 
     let instance_pre = linker

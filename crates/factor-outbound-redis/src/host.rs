@@ -16,6 +16,7 @@ use spin_world::v2::redis as v2;
 use tracing::field::Empty;
 use tracing::{Level, instrument};
 
+use crate::RedisConnectionCache;
 use crate::allowed_hosts::AllowedHostChecker;
 
 const REDIS_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -23,12 +24,15 @@ const REDIS_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_
 const WRONG_TYPE: &str = "WRONGTYPE";
 
 pub struct InstanceState {
+    pub component_id: String,
     pub(crate) allowed_host_checker: AllowedHostChecker,
     pub blocked_networks: BlockedNetworks,
     pub connections: spin_resource_table::Table<(
         MultiplexedConnection,
+        String,
         spin_factor_outbound_networking::ConnectionPermit,
     )>,
+    pub connection_cache: RedisConnectionCache,
     pub semaphore: ConnectionSemaphore,
     pub otel: OtelFactorState,
 }
@@ -43,6 +47,8 @@ impl InstanceState {
         address: String,
     ) -> Result<Resource<v2::Connection>, v2::Error> {
         let (conn, permit) = Self::establish_connection_impl(
+            &self.component_id,
+            &self.connection_cache,
             &self.semaphore,
             &self.blocked_networks,
             address.as_str(),
@@ -50,12 +56,14 @@ impl InstanceState {
         .await
         .map_err(to_v2_error)?;
         self.connections
-            .push((conn, permit))
+            .push((conn, address, permit))
             .map(Resource::new_own)
             .map_err(|_| v2::Error::TooManyConnections)
     }
 
     async fn establish_connection_impl(
+        component_id: &str,
+        connection_cache: &RedisConnectionCache,
         semaphore: &ConnectionSemaphore,
         blocked_networks: &BlockedNetworks,
         address: &str,
@@ -70,6 +78,9 @@ impl InstanceState {
             .acquire()
             .await
             .map_err(|_| v3::Error::TooManyConnections)?;
+        if let Some(conn) = connection_cache.get(component_id, address) {
+            return Ok((conn, permit));
+        }
         let config = AsyncConnectionConfig::new()
             .set_dns_resolver(SpinDnsResolver(blocked_networks.clone()))
             .set_connection_timeout(Some(REDIS_CONNECTION_TIMEOUT))
@@ -79,16 +90,17 @@ impl InstanceState {
             .get_multiplexed_async_connection_with_config(&config)
             .await
             .map_err(other_error_v3)?;
+        connection_cache.insert(component_id, address, conn.clone());
         Ok((conn, permit))
     }
 
-    async fn get_conn(
+    fn get_conn_v2(
         &mut self,
         connection: Resource<v2::Connection>,
-    ) -> Result<&mut MultiplexedConnection, v2::Error> {
+    ) -> Result<(MultiplexedConnection, String), v2::Error> {
         self.connections
-            .get_mut(connection.rep())
-            .map(|(conn, _permit)| conn)
+            .get(connection.rep())
+            .map(|(conn, addr, _permit)| (conn.clone(), addr.clone()))
             .ok_or(v2::Error::Other(
                 "could not find connection for resource".into(),
             ))
@@ -97,10 +109,10 @@ impl InstanceState {
     fn get_conn_v3(
         &mut self,
         connection: Resource<v3::Connection>,
-    ) -> Result<MultiplexedConnection, v3::Error> {
+    ) -> Result<(MultiplexedConnection, String), v3::Error> {
         self.connections
             .get(connection.rep())
-            .map(|(conn, _permit)| conn.clone())
+            .map(|(conn, addr, _permit)| (conn.clone(), addr.clone()))
             .ok_or(v3::Error::Other(
                 "could not find connection for resource".into(),
             ))
@@ -252,13 +264,54 @@ impl crate::RedisFactorData {
     fn get_conn<T: Send>(
         accessor: &Accessor<T, Self>,
         connection: Resource<v3::Connection>,
-    ) -> Result<MultiplexedConnection, v3::Error> {
+    ) -> Result<(MultiplexedConnection, String, String, RedisConnectionCache), v3::Error> {
         accessor.with(|mut access| {
             let host = access.get();
             host.otel.reparent_tracing_span();
-            host.get_conn_v3(connection)
+            let (conn, addr) = host.get_conn_v3(connection)?;
+            Ok((
+                conn,
+                host.component_id.clone(),
+                addr,
+                host.connection_cache.clone(),
+            ))
         })
     }
+}
+
+fn is_session_mutating_command(command: &str) -> bool {
+    matches!(
+        command.trim().to_ascii_uppercase().as_str(),
+        "SELECT"
+            | "AUTH"
+            | "HELLO"
+            | "CLIENT"
+            | "MULTI"
+            | "EXEC"
+            | "DISCARD"
+            | "WATCH"
+            | "UNWATCH"
+            | "SUBSCRIBE"
+            | "PSUBSCRIBE"
+            | "SSUBSCRIBE"
+            | "MONITOR"
+            | "RESET"
+            | "READONLY"
+            | "READWRITE"
+            | "QUIT"
+    )
+}
+
+fn evict_on_error<T>(
+    res: Result<T, v3::Error>,
+    component_id: &str,
+    addr: &str,
+    cache: &RedisConnectionCache,
+) -> Result<T, v3::Error> {
+    if matches!(&res, Err(v3::Error::Other(_))) {
+        cache.invalidate(component_id, addr);
+    }
+    res
 }
 
 impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
@@ -268,15 +321,18 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         accessor: &Accessor<T, Self>,
         address: String,
     ) -> Result<Resource<v3::Connection>, v3::Error> {
-        let (allowed_host_checker, blocked_networks, semaphore) = accessor.with(|mut access| {
-            let host = access.get();
-            host.otel.reparent_tracing_span();
-            (
-                host.allowed_host_checker.clone(),
-                host.blocked_networks.clone(),
-                host.semaphore.clone(),
-            )
-        });
+        let (component_id, connection_cache, allowed_host_checker, blocked_networks, semaphore) =
+            accessor.with(|mut access| {
+                let host = access.get();
+                host.otel.reparent_tracing_span();
+                (
+                    host.component_id.clone(),
+                    host.connection_cache.clone(),
+                    host.allowed_host_checker.clone(),
+                    host.blocked_networks.clone(),
+                    host.semaphore.clone(),
+                )
+            });
 
         if !allowed_host_checker
             .is_address_allowed(&address)
@@ -287,6 +343,8 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         }
 
         let (conn, permit) = InstanceState::establish_connection_impl(
+            &component_id,
+            &connection_cache,
             &semaphore,
             &blocked_networks,
             address.as_str(),
@@ -296,7 +354,7 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         accessor.with(|mut access| {
             let host = access.get();
             host.connections
-                .push((conn, permit))
+                .push((conn, address, permit))
                 .map(Resource::new_own)
                 .map_err(|_| v3::Error::TooManyConnections)
         })
@@ -310,8 +368,13 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         channel: String,
         payload: v3::Payload,
     ) -> Result<(), v3::Error> {
-        let mut conn = Self::get_conn(accessor, connection)?;
-        operations::publish(&mut conn, channel, payload).await
+        let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        evict_on_error(
+            operations::publish(&mut conn, channel, payload).await,
+            &comp_id,
+            &addr,
+            &cache,
+        )
     }
 
     #[instrument(name = "spin_outbound_redis.get", skip(accessor, connection), err(level = Level::INFO),
@@ -321,8 +384,13 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         connection: Resource<v3::Connection>,
         key: String,
     ) -> Result<Option<v3::Payload>, v3::Error> {
-        let mut conn = Self::get_conn(accessor, connection)?;
-        operations::get(&mut conn, key).await
+        let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        evict_on_error(
+            operations::get(&mut conn, key).await,
+            &comp_id,
+            &addr,
+            &cache,
+        )
     }
 
     #[instrument(name = "spin_outbound_redis.set", skip(accessor, connection, value), err(level = Level::INFO),
@@ -333,8 +401,13 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         key: String,
         value: v3::Payload,
     ) -> Result<(), v3::Error> {
-        let mut conn = Self::get_conn(accessor, connection)?;
-        operations::set(&mut conn, key, value).await
+        let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        evict_on_error(
+            operations::set(&mut conn, key, value).await,
+            &comp_id,
+            &addr,
+            &cache,
+        )
     }
 
     #[instrument(name = "spin_outbound_redis.incr", skip(accessor, connection), err(level = Level::INFO),
@@ -344,8 +417,13 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         connection: Resource<v3::Connection>,
         key: String,
     ) -> Result<i64, v3::Error> {
-        let mut conn = Self::get_conn(accessor, connection)?;
-        operations::incr(&mut conn, key).await
+        let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        evict_on_error(
+            operations::incr(&mut conn, key).await,
+            &comp_id,
+            &addr,
+            &cache,
+        )
     }
 
     #[instrument(name = "spin_outbound_redis.del", skip(accessor, connection), err(level = Level::INFO),
@@ -355,8 +433,13 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         connection: Resource<v3::Connection>,
         keys: Vec<String>,
     ) -> Result<u32, v3::Error> {
-        let mut conn = Self::get_conn(accessor, connection)?;
-        operations::del(&mut conn, keys).await
+        let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        evict_on_error(
+            operations::del(&mut conn, keys).await,
+            &comp_id,
+            &addr,
+            &cache,
+        )
     }
 
     #[instrument(name = "spin_outbound_redis.sadd", skip(accessor, connection, values), err(level = Level::INFO),
@@ -367,8 +450,13 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         key: String,
         values: Vec<String>,
     ) -> Result<u32, v3::Error> {
-        let mut conn = Self::get_conn(accessor, connection)?;
-        operations::sadd(&mut conn, key, values).await
+        let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        evict_on_error(
+            operations::sadd(&mut conn, key, values).await,
+            &comp_id,
+            &addr,
+            &cache,
+        )
     }
 
     #[instrument(name = "spin_outbound_redis.smembers", skip(accessor, connection), err(level = Level::INFO),
@@ -378,8 +466,13 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         connection: Resource<v3::Connection>,
         key: String,
     ) -> Result<Vec<String>, v3::Error> {
-        let mut conn = Self::get_conn(accessor, connection)?;
-        operations::smembers(&mut conn, key).await
+        let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        evict_on_error(
+            operations::smembers(&mut conn, key).await,
+            &comp_id,
+            &addr,
+            &cache,
+        )
     }
 
     #[instrument(name = "spin_outbound_redis.srem", skip(accessor, connection, values), err(level = Level::INFO),
@@ -390,8 +483,13 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         key: String,
         values: Vec<String>,
     ) -> Result<u32, v3::Error> {
-        let mut conn = Self::get_conn(accessor, connection)?;
-        operations::srem(&mut conn, key, values).await
+        let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        evict_on_error(
+            operations::srem(&mut conn, key, values).await,
+            &comp_id,
+            &addr,
+            &cache,
+        )
     }
 
     #[instrument(name = "spin_outbound_redis.execute", skip(accessor, connection), err(level = Level::INFO),
@@ -402,10 +500,17 @@ impl<T: Send> v3::HostConnectionWithStore<T> for crate::RedisFactorData {
         command: String,
         arguments: Vec<v3::RedisParameter>,
     ) -> Result<Vec<v3::RedisResult>, v3::Error> {
-        let mut conn = Self::get_conn(accessor, connection)?;
-        Ok(operations::execute(&mut conn, command, arguments)
-            .await?
-            .into_v3())
+        let (mut conn, comp_id, addr, cache) = Self::get_conn(accessor, connection)?;
+        if is_session_mutating_command(&command) {
+            cache.invalidate(&comp_id, &addr);
+        }
+        evict_on_error(
+            operations::execute(&mut conn, command, arguments).await,
+            &comp_id,
+            &addr,
+            &cache,
+        )
+        .map(RedisResults::into_v3)
     }
 }
 
@@ -450,9 +555,14 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<(), v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
 
-        Ok(operations::publish(conn, channel, payload).await?)
+        Ok(evict_on_error(
+            operations::publish(&mut conn, channel, payload).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.get", skip(self, connection), err(level = Level::INFO),
@@ -464,9 +574,14 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<Option<Vec<u8>>, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
 
-        Ok(operations::get(conn, key).await?)
+        Ok(evict_on_error(
+            operations::get(&mut conn, key).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.set", skip(self, connection, value), err(level = Level::INFO),
@@ -479,8 +594,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<(), v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::set(conn, key, value).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::set(&mut conn, key, value).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.incr", skip(self, connection), err(level = Level::INFO),
@@ -492,8 +612,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<i64, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::incr(conn, key).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::incr(&mut conn, key).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.del", skip(self, connection), err(level = Level::INFO),
@@ -505,8 +630,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<u32, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::del(conn, keys).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::del(&mut conn, keys).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.sadd", skip(self, connection, values), err(level = Level::INFO),
@@ -519,8 +649,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<u32, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::sadd(conn, key, values).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::sadd(&mut conn, key, values).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.smembers", skip(self, connection), err(level = Level::INFO),
@@ -532,8 +667,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<Vec<String>, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::smembers(conn, key).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::smembers(&mut conn, key).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.srem", skip(self, connection, values), err(level = Level::INFO),
@@ -546,8 +686,13 @@ impl v2::HostConnection for crate::InstanceState {
     ) -> Result<u32, v2::Error> {
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await.map_err(other_error_v2)?;
-        Ok(operations::srem(conn, key, values).await?)
+        let (mut conn, addr) = self.get_conn_v2(connection).map_err(other_error_v2)?;
+        Ok(evict_on_error(
+            operations::srem(&mut conn, key, values).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?)
     }
 
     #[instrument(name = "spin_outbound_redis.execute", skip(self, connection, arguments), err(level = Level::INFO),
@@ -567,12 +712,19 @@ impl v2::HostConnection for crate::InstanceState {
 
         self.otel.reparent_tracing_span();
 
-        let conn = self.get_conn(connection).await?;
+        let (mut conn, addr) = self.get_conn_v2(connection)?;
+        if is_session_mutating_command(&command) {
+            self.connection_cache.invalidate(&self.component_id, &addr);
+        }
 
         let arguments = arguments.into_iter().map(to_v3_param);
-        Ok(operations::execute(conn, command, arguments)
-            .await?
-            .into_v2())
+        Ok(evict_on_error(
+            operations::execute(&mut conn, command, arguments).await,
+            &self.component_id,
+            &addr,
+            &self.connection_cache,
+        )?
+        .into_v2())
     }
 
     async fn drop(&mut self, connection: Resource<v2::Connection>) -> anyhow::Result<()> {

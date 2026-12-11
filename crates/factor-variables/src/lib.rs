@@ -4,7 +4,8 @@ pub mod runtime_config;
 use std::sync::Arc;
 
 use runtime_config::RuntimeConfig;
-use spin_expressions::{ProviderResolver as ExpressionResolver, Template};
+pub use spin_expressions::ProviderResolver as ExpressionResolver;
+use spin_expressions::Template;
 use spin_factor_otel::OtelFactorState;
 use spin_factors::{
     ConfigureAppContext, Factor, FactorData, InitContext, PrepareContext, RuntimeFactors,

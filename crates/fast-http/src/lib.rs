@@ -63,6 +63,18 @@ pub struct FastHttpServerConfig {
     pub sqlite_app_state: Option<spin_factor_sqlite::AppState>,
     pub variables_app_state: Option<spin_factor_variables::AppState>,
     pub key_value_app_state: Option<spin_factor_key_value::AppState>,
+    pub outbound_networking_app_state: Option<spin_factor_outbound_networking::AppState>,
+    pub outbound_pg_app_state: Option<
+        spin_factor_outbound_pg::AppState<
+            spin_factor_outbound_pg::client::PooledTokioClientFactory,
+        >,
+    >,
+    pub outbound_mysql_app_state: Option<spin_factor_outbound_mysql::AppState>,
+    pub outbound_redis_app_state: Option<spin_factor_outbound_redis::AppState>,
+    pub outbound_http_app_state: Option<spin_factor_outbound_http::AppState>,
+    pub outbound_http_self_origin: Option<spin_factor_outbound_http::SelfRequestOrigin>,
+    pub outbound_http_interceptor:
+        Option<Arc<dyn spin_factor_outbound_http::intercept::OutboundHttpInterceptor>>,
 }
 
 /// A compiled, ready-to-serve fast HTTP server.
@@ -97,10 +109,16 @@ impl FastHttpServer {
                 pool_cfg.max_reuse_count = reuse;
             }
 
+            let has_networking =
+                cfg.outbound_networking_app_state.is_some() && cfg.variables_app_state.is_some();
             let factor_flags = FastFactorFlags {
                 sqlite: cfg.sqlite_app_state.is_some(),
                 variables: cfg.variables_app_state.is_some(),
                 key_value: cfg.key_value_app_state.is_some(),
+                outbound_pg: has_networking && cfg.outbound_pg_app_state.is_some(),
+                outbound_mysql: has_networking && cfg.outbound_mysql_app_state.is_some(),
+                outbound_redis: has_networking && cfg.outbound_redis_app_state.is_some(),
+                outbound_http: has_networking && cfg.outbound_http_app_state.is_some(),
             };
             if let Some(analyzed) = analyze_wasm(&spec.wasm_bytes)? {
                 tracing::info!(
@@ -118,6 +136,10 @@ impl FastHttpServer {
                     sqlite = factor_flags.sqlite,
                     variables = factor_flags.variables,
                     key_value = factor_flags.key_value,
+                    outbound_pg = factor_flags.outbound_pg,
+                    outbound_mysql = factor_flags.outbound_mysql,
+                    outbound_redis = factor_flags.outbound_redis,
+                    outbound_http = factor_flags.outbound_http,
                     "spin-fast-http: component eligible for blazingly-fast WASIp3 engine"
                 );
                 let mut p3_pool_cfg = pool_cfg;
@@ -135,6 +157,13 @@ impl FastHttpServer {
                         sqlite: cfg.sqlite_app_state.clone(),
                         variables: cfg.variables_app_state.clone(),
                         key_value: cfg.key_value_app_state.clone(),
+                        outbound_networking: cfg.outbound_networking_app_state.clone(),
+                        outbound_pg: cfg.outbound_pg_app_state.clone(),
+                        outbound_mysql: cfg.outbound_mysql_app_state.clone(),
+                        outbound_redis: cfg.outbound_redis_app_state.clone(),
+                        outbound_http: cfg.outbound_http_app_state.clone(),
+                        outbound_http_self_origin: cfg.outbound_http_self_origin.clone(),
+                        outbound_http_interceptor: cfg.outbound_http_interceptor.clone(),
                     },
                 )?;
                 compiled_map.insert(spec.id, CompiledEntry::WasiP3(compiled));

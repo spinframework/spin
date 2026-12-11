@@ -335,11 +335,64 @@ impl<F: RuntimeFactors> HttpServer<F> {
     }
 
     fn try_build_fast_server(
-        &self,
+        self: &Arc<Self>,
     ) -> anyhow::Result<Option<(spin_fast_http::FastHttpServer, &'static str)>> {
         if std::env::var_os("SPIN_DISABLE_FAST_HTTP").is_some() {
             return Ok(None);
         }
+
+        let sqlite_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_sqlite::SqliteFactor>()
+            .ok()
+            .cloned();
+        let variables_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_variables::VariablesFactor>()
+            .ok()
+            .cloned();
+        let key_value_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_key_value::KeyValueFactor>()
+            .ok()
+            .cloned();
+        let outbound_networking_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_networking::OutboundNetworkingFactor>()
+            .ok()
+            .cloned();
+        let outbound_pg_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_pg::OutboundPgFactor>()
+            .ok()
+            .cloned();
+        let outbound_mysql_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_mysql::OutboundMysqlFactor>()
+            .ok()
+            .cloned();
+        let outbound_redis_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_redis::OutboundRedisFactor>()
+            .ok()
+            .cloned();
+        let outbound_http_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_http::OutboundHttpFactor>()
+            .ok()
+            .cloned();
+        let has_p3_networking = outbound_networking_app_state
+            .as_ref()
+            .is_some_and(|net| !net.has_socket_connection_semaphore())
+            && variables_app_state.is_some();
 
         let mut fast_components = Vec::new();
         let mut static_responses = HashMap::new();
@@ -368,18 +421,25 @@ impl<F: RuntimeFactors> HttpServer<F> {
             }
 
             // Accelerate WASIp2 and WASIp3 components; WAGI and legacy Spin 0.x use standard Spin.
-            if !matches!(
+            let is_wasip3 = matches!(
                 self.component_handler_types.get(comp_id),
-                Some(HandlerType::Wasi0_2(_) | HandlerType::Wasi0_3(_))
-            ) {
+                Some(HandlerType::Wasi0_3(_))
+            );
+            if !is_wasip3
+                && !matches!(
+                    self.component_handler_types.get(comp_id),
+                    Some(HandlerType::Wasi0_2(_))
+                )
+            {
                 return Ok(None);
             }
 
             let Some(app_comp) = self.trigger_app.app().get_component(comp_id) else {
                 return Ok(None);
             };
-            // Fall back if the component mounts host files, composes component dependencies,
-            // or declares any allowed outbound hosts (which require Spin's OutboundHttpFactor).
+            // Fall back if the component mounts host files or composes component dependencies.
+            // Outbound hosts are supported on WASIp3 when OutboundNetworkingFactor + VariablesFactor
+            // are wired; WASIp2 components with outbound hosts stay on standard Spin.
             let has_outbound_hosts =
                 ["allowed_outbound_hosts", "allowed_http_hosts"]
                     .iter()
@@ -390,10 +450,15 @@ impl<F: RuntimeFactors> HttpServer<F> {
                             .get(*k)
                             .is_some_and(|v| v.as_array().is_none_or(|arr| !arr.is_empty()))
                     });
+            let outbound_hosts_unsupported = has_outbound_hosts
+                && (!is_wasip3
+                    || !has_p3_networking
+                    || self.listen_addr.port() == 0
+                    || self.find_free_port);
             if app_comp.files().next().is_some()
                 || !app_comp.locked.dependencies.is_empty()
                 || !app_comp.locked.trigger_dependencies.is_empty()
-                || has_outbound_hosts
+                || outbound_hosts_unsupported
             {
                 return Ok(None);
             }
@@ -444,30 +509,20 @@ impl<F: RuntimeFactors> HttpServer<F> {
         let info = AppInfo::new(self.trigger_app.app());
         let app_info_json = serde_json::to_vec_pretty(&info)?;
 
-        let (tls_acceptor, scheme) = if let Some(tls_cfg) = &self.tls_config {
-            (Some(tls_cfg.server_config()?), "https")
+        let (tls_acceptor, scheme, scheme_val) = if let Some(tls_cfg) = &self.tls_config {
+            (Some(tls_cfg.server_config()?), "https", Scheme::HTTPS)
         } else {
-            (None, "http")
+            (None, "http", Scheme::HTTP)
         };
 
-        let sqlite_app_state = self
-            .trigger_app
-            .configured_app()
-            .app_state::<spin_factor_sqlite::SqliteFactor>()
-            .ok()
-            .cloned();
-        let variables_app_state = self
-            .trigger_app
-            .configured_app()
-            .app_state::<spin_factor_variables::VariablesFactor>()
-            .ok()
-            .cloned();
-        let key_value_app_state = self
-            .trigger_app
-            .configured_app()
-            .app_state::<spin_factor_key_value::KeyValueFactor>()
-            .ok()
-            .cloned();
+        let outbound_http_self_origin = if self.listen_addr.port() != 0 && !self.find_free_port {
+            SelfRequestOrigin::create(scheme_val, &self.listen_addr.to_string()).ok()
+        } else {
+            None
+        };
+        let outbound_http_interceptor: Option<
+            Arc<dyn spin_factor_outbound_http::intercept::OutboundHttpInterceptor>,
+        > = Some(Arc::new(OutboundHttpInterceptor::new(self.clone())));
 
         let cfg = spin_fast_http::FastHttpServerConfig {
             listen_addr: self.listen_addr,
@@ -484,6 +539,13 @@ impl<F: RuntimeFactors> HttpServer<F> {
             sqlite_app_state,
             variables_app_state,
             key_value_app_state,
+            outbound_networking_app_state,
+            outbound_pg_app_state,
+            outbound_mysql_app_state,
+            outbound_redis_app_state,
+            outbound_http_app_state,
+            outbound_http_self_origin,
+            outbound_http_interceptor,
         };
 
         match spin_fast_http::FastHttpServer::try_build(cfg)? {

@@ -7,6 +7,7 @@ license = { workspace = true }
 
 [dependencies]
 anyhow = { workspace = true }
+moka = { version = "0.12", features = ["sync"] }
 opentelemetry-semantic-conventions = { workspace = true }
 redis = { workspace = true , features = ["tokio-comp", "tokio-native-tls-comp", "aio"] }
 serde = { workspace = true }
