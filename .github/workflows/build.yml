@@ -23,7 +23,7 @@ jobs:
   dependency-review:
     name: Review new dependencies for known vulnerabilities
     runs-on: "ubuntu-22.04"
-    if: ${{ github.event_name == 'pull_request' }}
+    if: ${{ github.event_name == 'pull_request' && github.repository_owner == 'spinframework' }}
     steps:
       - name: 'Checkout Repository'
         uses: actions/checkout@v7
@@ -146,7 +146,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
-        runner: [ubuntu-22.04-4core-spin, macos-15]
+        runner: [ubuntu-22.04, macos-15]
     steps:
       - uses: actions/checkout@v7
 

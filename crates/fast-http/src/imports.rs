@@ -277,17 +277,18 @@ impl Host {
             let mut host_val: Option<String> = None;
             let mut rest = self.req_raw_headers.as_slice();
             while !rest.is_empty() {
-                let end = rest
-                    .windows(2)
-                    .position(|w| w == b"\r\n")
-                    .unwrap_or(rest.len());
-                let line = &rest[..end];
-                rest = if end + 2 <= rest.len() {
-                    &rest[end + 2..]
+                let line_end = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+                let line = if line_end > 0 && rest[line_end - 1] == b'\r' {
+                    &rest[..line_end - 1]
+                } else {
+                    &rest[..line_end]
+                };
+                rest = if line_end < rest.len() {
+                    &rest[line_end + 1..]
                 } else {
                     &[]
                 };
-                if let Some(colon) = line.iter().position(|&b| b == b':') {
+                if let Some(colon) = memchr::memchr(b':', line) {
                     let name = String::from_utf8_lossy(&line[..colon]).to_ascii_lowercase();
                     let val = line[colon + 1..].trim_ascii().to_vec();
                     if name == "host" && host_val.is_none() {
