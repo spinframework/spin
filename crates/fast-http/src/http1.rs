@@ -464,7 +464,7 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
         // Read body if present
         let (body_slice_range, consumed) = if head.chunked {
             let mut tmp = [0u8; 8192];
-            match read_chunked_tcp(&mut stream, &mut rbuf, head.body_start, &mut tmp).await {
+            match read_chunked(&mut stream, &mut rbuf, head.body_start, &mut tmp).await {
                 Ok((decoded, consumed)) => {
                     let start = rbuf.len();
                     rbuf.extend_from_slice(&decoded);
@@ -581,19 +581,35 @@ async fn serve_generic_conn<S: AsyncRead + AsyncWrite + Unpin>(
             return;
         }
 
-        let need = head.body_start + head.content_length;
-        while rbuf.len() < need {
-            match tokio::time::timeout(READ_TIMEOUT, stream.read(&mut tmp)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
-                Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
+        let (body_slice_range, consumed) = if head.chunked {
+            match read_chunked(&mut stream, &mut rbuf, head.body_start, &mut tmp).await {
+                Ok((decoded, consumed)) => {
+                    let start = rbuf.len();
+                    rbuf.extend_from_slice(&decoded);
+                    ((start..rbuf.len()), consumed)
+                }
+                Err(code) => {
+                    write_simple_error(&mut wbuf, code, reason(code).as_bytes());
+                    let _ = stream.write_all(&wbuf).await;
+                    return;
+                }
             }
-        }
+        } else {
+            let need = head.body_start + head.content_length;
+            while rbuf.len() < need {
+                match tokio::time::timeout(READ_TIMEOUT, stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                    Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            ((head.body_start..need), need)
+        };
 
         let req = RequestSlice {
             method: &rbuf[..head.method_end],
             target: &rbuf[head.target_start..head.target_end],
             raw_headers: &rbuf[head.headers_start..head.headers_end],
-            body: &rbuf[head.body_start..need],
+            body: &rbuf[body_slice_range],
         };
 
         dispatch_http_request(&state, req, client_addr, is_tls, &mut wbuf).await;
@@ -604,27 +620,44 @@ async fn serve_generic_conn<S: AsyncRead + AsyncWrite + Unpin>(
         if !head.keep_alive {
             return;
         }
-        if need == rbuf.len() {
+        if head.chunked {
+            rbuf.truncate(consumed);
+        }
+        if consumed == rbuf.len() {
             rbuf.clear();
         } else {
-            rbuf.drain(..need);
+            rbuf.drain(..consumed);
         }
     }
 }
 
-async fn read_chunked_tcp(
-    stream: &mut TcpStream,
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
+
+async fn read_chunked<S: AsyncRead + Unpin>(
+    stream: &mut S,
     rbuf: &mut Vec<u8>,
     body_start: usize,
     tmp: &mut [u8],
 ) -> Result<(Vec<u8>, usize), u16> {
     let mut out = Vec::new();
     let mut cursor = body_start;
+    let max_wire_bytes = body_start
+        .saturating_add(MAX_BODY_BYTES)
+        .saturating_add(MAX_HEADER_BYTES);
     loop {
-        // Read size line
+        // Read chunk-size line with strict byte bound to prevent unbounded memory growth.
         let size_end = loop {
-            if let Some(rel) = rbuf[cursor..].windows(2).position(|w| w == b"\r\n") {
+            if let Some(rel) = find_crlf(&rbuf[cursor..]) {
+                if rel > MAX_CHUNK_LINE_BYTES {
+                    return Err(400);
+                }
                 break cursor + rel;
+            }
+            if rbuf.len().saturating_sub(cursor) > MAX_CHUNK_LINE_BYTES {
+                return Err(400);
+            }
+            if rbuf.len() > max_wire_bytes {
+                return Err(413);
             }
             match tokio::time::timeout(READ_TIMEOUT, stream.read(tmp)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(400),
@@ -641,26 +674,44 @@ async fn read_chunked_tcp(
         };
         cursor = size_end + 2;
         if chunk_len == 0 {
-            // Trailing CRLF
-            while rbuf.len() < cursor + 2 {
+            // Trailing CRLF (or optional trailer headers terminated by CRLF).
+            loop {
+                if rbuf.len() >= cursor + 2 && &rbuf[cursor..cursor + 2] == b"\r\n" {
+                    return Ok((out, cursor + 2));
+                }
+                if let Some(end_rel) = find_crlfcrlf(&rbuf[cursor..]) {
+                    return Ok((out, cursor + end_rel + 4));
+                }
+                if rbuf.len().saturating_sub(cursor) > MAX_HEADER_BYTES {
+                    return Err(431);
+                }
                 match tokio::time::timeout(READ_TIMEOUT, stream.read(tmp)).await {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(400),
                     Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
                 }
             }
-            return Ok((out, cursor + 2));
         }
         if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
             return Err(413);
         }
-        while rbuf.len() < cursor + chunk_len + 2 {
+        let chunk_end = cursor
+            .checked_add(chunk_len)
+            .and_then(|n| n.checked_add(2))
+            .ok_or(413u16)?;
+        if chunk_end > max_wire_bytes {
+            return Err(413);
+        }
+        while rbuf.len() < chunk_end {
             match tokio::time::timeout(READ_TIMEOUT, stream.read(tmp)).await {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(400),
                 Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
             }
         }
+        if &rbuf[cursor + chunk_len..chunk_end] != b"\r\n" {
+            return Err(400);
+        }
         out.extend_from_slice(&rbuf[cursor..cursor + chunk_len]);
-        cursor += chunk_len + 2;
+        cursor = chunk_end;
     }
 }
 
