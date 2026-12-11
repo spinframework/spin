@@ -1,0 +1,653 @@
+//! Share-nothing per-core `SO_REUSEPORT` HTTP/1.1 keep-alive server with zero-copy framing
+//! and `try_read` / `try_write` fast-path bypass.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use socket2::{Domain, Protocol, Socket, Type};
+use spin_http_routes::{Router, TriggerLookupKey};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+
+use crate::imports::{SpinRouteMeta, reason};
+use crate::mailbox::write_simple_error;
+use crate::pool::{CompiledComponent, RequestSlice, WorkerPool, execute_request};
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Pre-formatted in-RAM static response (for Spin `static_response` triggers).
+#[derive(Clone, Debug)]
+pub struct PreformattedStaticResponse {
+    pub wire: Vec<u8>,
+}
+
+impl PreformattedStaticResponse {
+    pub fn from_parts(status: u16, headers: &[(String, String)], body: Option<&[u8]>) -> Self {
+        let body = body.unwrap_or(&[]);
+        let mut wire = Vec::with_capacity(128 + body.len());
+        let _ = write!(wire, "HTTP/1.1 {status} {}\r\n", reason(status));
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("content-length")
+                || k.eq_ignore_ascii_case("transfer-encoding")
+            {
+                continue;
+            }
+            let _ = write!(wire, "{k}: {v}\r\n");
+        }
+        let _ = write!(wire, "content-length: {}\r\n\r\n", body.len());
+        wire.extend_from_slice(body);
+        Self { wire }
+    }
+}
+
+/// Shared immutable routing & component table cloned into every worker thread.
+pub struct SharedApp {
+    pub router: Router,
+    /// When there is a single catch-all `/...` component route, skip `routefinder` on the hot path.
+    pub single_catchall: Option<(String, SpinRouteMeta)>,
+    pub components: HashMap<String, Arc<CompiledComponent>>,
+    pub static_responses: HashMap<TriggerLookupKey, PreformattedStaticResponse>,
+    pub app_info_json: Vec<u8>,
+    pub tls_acceptor: Option<TlsAcceptor>,
+}
+
+/// Per-worker thread-local pool map (`!Send`, zero locking).
+struct WorkerState {
+    shared: Arc<SharedApp>,
+    pools: HashMap<String, Rc<RefCell<WorkerPool>>>,
+    single_pool: Option<Rc<RefCell<WorkerPool>>>,
+}
+
+impl WorkerState {
+    fn new(shared: Arc<SharedApp>) -> Self {
+        let mut pools = HashMap::with_capacity(shared.components.len());
+        for (id, comp) in &shared.components {
+            pools.insert(
+                id.clone(),
+                Rc::new(RefCell::new(WorkerPool::new(Arc::clone(comp)))),
+            );
+        }
+        let single_pool = shared
+            .single_catchall
+            .as_ref()
+            .and_then(|(id, _)| pools.get(id).cloned());
+        Self {
+            shared,
+            pools,
+            single_pool,
+        }
+    }
+
+    async fn prewarm(&self) {
+        for (id, pool) in &self.pools {
+            let compiled = &self.shared.components[id];
+            for _ in 0..2 {
+                if let Ok(inst) = WorkerPool::instantiate_from(compiled).await {
+                    pool.borrow_mut().checkin(inst);
+                }
+            }
+        }
+    }
+}
+
+/// Binds a `SO_REUSEPORT` TCP listener on `addr` (or standard bind if port == 0).
+pub fn bind_reuseport(addr: SocketAddr) -> Result<std::net::TcpListener> {
+    let domain = if addr.is_ipv4() {
+        Domain::IPV4
+    } else {
+        Domain::IPV6
+    };
+    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(unix)]
+    sock.set_reuse_port(true)?;
+    sock.set_nonblocking(true)?;
+    sock.bind(&addr.into())
+        .with_context(|| format!("failed to bind {addr}"))?;
+    sock.listen(4096)?;
+    Ok(sock.into())
+}
+
+/// Spawns `threads` share-nothing single-threaded Tokio workers with `SO_REUSEPORT`
+/// starting from an already-bound first listener.
+pub fn run_workers_with_first(
+    first_listener: std::net::TcpListener,
+    threads: usize,
+    shared: Arc<SharedApp>,
+) -> Result<()> {
+    let threads = threads.max(1);
+    let actual_addr = first_listener.local_addr()?;
+
+    let mut handles = Vec::with_capacity(threads);
+    for idx in 0..threads {
+        let std_listener = if idx == 0 {
+            first_listener.try_clone()?
+        } else {
+            bind_reuseport(actual_addr)?
+        };
+        let shared = Arc::clone(&shared);
+        let h = std::thread::Builder::new()
+            .name(format!("spin-fast-w{idx}"))
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build worker Tokio runtime");
+                let local = tokio::task::LocalSet::new();
+                rt.block_on(local.run_until(async move {
+                    let listener = TcpListener::from_std(std_listener)
+                        .expect("failed to convert std TcpListener");
+                    let state = Rc::new(WorkerState::new(shared));
+                    state.prewarm().await;
+                    accept_loop(listener, state).await;
+                }));
+            })
+            .context("failed to spawn worker thread")?;
+        handles.push(h);
+    }
+
+    for h in handles {
+        let _ = h.join();
+    }
+    Ok(())
+}
+
+/// Spawns `threads` share-nothing single-threaded Tokio workers with `SO_REUSEPORT`.
+pub fn run_workers(listen_addr: SocketAddr, threads: usize, shared: Arc<SharedApp>) -> Result<()> {
+    let first_listener = bind_reuseport(listen_addr)?;
+    run_workers_with_first(first_listener, threads, shared)
+}
+
+async fn accept_loop(listener: TcpListener, state: Rc<WorkerState>) {
+    loop {
+        let (stream, client_addr) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                tracing::debug!(?err, "accept error");
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let state = Rc::clone(&state);
+        tokio::task::spawn_local(async move {
+            if let Some(acceptor) = state.shared.tls_acceptor.clone() {
+                if let Ok(Ok(tls_stream)) =
+                    tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
+                {
+                    serve_generic_conn(tls_stream, client_addr, true, state).await;
+                }
+            } else {
+                serve_tcp_conn(stream, client_addr, state).await;
+            }
+        });
+    }
+}
+
+struct ParsedHead {
+    method_end: usize,
+    target_start: usize,
+    target_end: usize,
+    headers_start: usize,
+    headers_end: usize,
+    body_start: usize,
+    content_length: usize,
+    chunked: bool,
+    keep_alive: bool,
+}
+
+/// Zero-allocation HTTP/1.1 request head parser.
+#[inline]
+fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead>, u16> {
+    let Some(header_end_rel) = find_crlfcrlf(buf) else {
+        if buf.len() > MAX_HEADER_BYTES {
+            return Err(431);
+        }
+        return Ok(None);
+    };
+    let head = &buf[..header_end_rel];
+    let body_start = header_end_rel + 4;
+
+    let Some(line_end) = head.windows(2).position(|w| w == b"\r\n") else {
+        return Err(400);
+    };
+    let req_line = &head[..line_end];
+    let Some(sp1) = req_line.iter().position(|&b| b == b' ') else {
+        return Err(400);
+    };
+    let rest1 = &req_line[sp1 + 1..];
+    let Some(sp2_rel) = rest1.iter().position(|&b| b == b' ') else {
+        return Err(400);
+    };
+    let target_start = sp1 + 1;
+    let target_end = target_start + sp2_rel;
+    let version = &rest1[sp2_rel + 1..];
+    let mut keep_alive = version == b"HTTP/1.1";
+
+    let headers_start = line_end + 2;
+    let headers_end = header_end_rel;
+    let mut content_length = 0usize;
+    let mut chunked = false;
+
+    let mut cursor = headers_start;
+    while cursor < headers_end {
+        let rem = &head[cursor..headers_end];
+        let next = rem
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap_or(rem.len());
+        let line = &rem[..next];
+        cursor += next + 2;
+        if line.is_empty() {
+            continue;
+        }
+        // Fast-skip headers that don't start with 'c'/'C' or 't'/'T'
+        let first = line[0] | 0x20;
+        if first != b'c' && first != b't' {
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return Err(400);
+        };
+        let name = &line[..colon];
+        let val = line[colon + 1..].trim_ascii();
+        if name.eq_ignore_ascii_case(b"content-length") {
+            let Ok(s) = std::str::from_utf8(val) else {
+                return Err(400);
+            };
+            let Ok(n) = s.parse::<usize>() else {
+                return Err(400);
+            };
+            if n > MAX_BODY_BYTES {
+                return Err(413);
+            }
+            content_length = n;
+        } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
+            if val.windows(7).any(|w| w.eq_ignore_ascii_case(b"chunked")) {
+                chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case(b"connection") {
+            if val.eq_ignore_ascii_case(b"close") {
+                keep_alive = false;
+            } else if val.eq_ignore_ascii_case(b"keep-alive") {
+                keep_alive = true;
+            }
+        }
+    }
+
+    Ok(Some(ParsedHead {
+        method_end: sp1,
+        target_start,
+        target_end,
+        headers_start,
+        headers_end,
+        body_start,
+        content_length,
+        chunked,
+        keep_alive,
+    }))
+}
+
+#[inline]
+fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// Fast plain-TCP connection loop using `try_read_buf` / `try_write` bypasses (zero extra copies).
+async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: Rc<WorkerState>) {
+    let mut rbuf = Vec::<u8>::with_capacity(16 * 1024);
+    let mut wbuf = Vec::<u8>::with_capacity(16 * 1024);
+
+    loop {
+        // Parse request head
+        let head = loop {
+            match parse_head(&rbuf) {
+                Ok(Some(h)) => break h,
+                Ok(None) => {
+                    let timeout = if rbuf.is_empty() {
+                        IDLE_TIMEOUT
+                    } else {
+                        READ_TIMEOUT
+                    };
+                    if rbuf.capacity() - rbuf.len() < 4096 {
+                        rbuf.reserve(8192);
+                    }
+                    match stream.try_read_buf(&mut rbuf) {
+                        Ok(0) => return,
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            match tokio::time::timeout(timeout, stream.read_buf(&mut rbuf)).await {
+                                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                                Ok(Ok(_)) => {}
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                Err(code) => {
+                    write_simple_error(&mut wbuf, code, reason(code).as_bytes());
+                    let _ = stream.write_all(&wbuf).await;
+                    return;
+                }
+            }
+        };
+
+        // Read body if present
+        let (body_slice_range, consumed) = if head.chunked {
+            let mut tmp = [0u8; 8192];
+            match read_chunked_tcp(&mut stream, &mut rbuf, head.body_start, &mut tmp).await {
+                Ok((decoded, consumed)) => {
+                    let start = rbuf.len();
+                    rbuf.extend_from_slice(&decoded);
+                    ((start..rbuf.len()), consumed)
+                }
+                Err(code) => {
+                    write_simple_error(&mut wbuf, code, reason(code).as_bytes());
+                    let _ = stream.write_all(&wbuf).await;
+                    return;
+                }
+            }
+        } else {
+            let need = head.body_start + head.content_length;
+            if rbuf.len() < need {
+                rbuf.reserve(need - rbuf.len());
+            }
+            while rbuf.len() < need {
+                match tokio::time::timeout(READ_TIMEOUT, stream.read_buf(&mut rbuf)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                    Ok(Ok(_)) => {}
+                }
+            }
+            ((head.body_start..need), need)
+        };
+
+        // Dispatch request
+        let req = RequestSlice {
+            method: &rbuf[..head.method_end],
+            target: &rbuf[head.target_start..head.target_end],
+            raw_headers: &rbuf[head.headers_start..head.headers_end],
+            body: &rbuf[body_slice_range.clone()],
+        };
+
+        dispatch_http_request(&state, req, client_addr, false, &mut wbuf).await;
+
+        // Fast-path write: try non-blocking write first before awaiting
+        if let Err(()) = write_all_fast_tcp(&mut stream, &wbuf).await {
+            return;
+        }
+
+        if !head.keep_alive {
+            return;
+        }
+        if head.chunked {
+            rbuf.truncate(consumed);
+        }
+        if consumed == rbuf.len() {
+            rbuf.clear();
+        } else {
+            rbuf.drain(..consumed);
+        }
+    }
+}
+
+#[inline]
+async fn write_all_fast_tcp(stream: &mut TcpStream, mut buf: &[u8]) -> Result<(), ()> {
+    while !buf.is_empty() {
+        match stream.try_write(buf) {
+            Ok(0) => return Err(()),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                stream.write_all(buf).await.map_err(|_| ())?;
+                return Ok(());
+            }
+            Err(_) => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+/// Generic `AsyncRead + AsyncWrite` loop (used for TLS streams).
+async fn serve_generic_conn<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    client_addr: SocketAddr,
+    is_tls: bool,
+    state: Rc<WorkerState>,
+) {
+    let mut rbuf = Vec::<u8>::with_capacity(16 * 1024);
+    let mut wbuf = Vec::<u8>::with_capacity(16 * 1024);
+    let mut tmp = [0u8; 8192];
+
+    loop {
+        let head = loop {
+            match parse_head(&rbuf) {
+                Ok(Some(h)) => break h,
+                Ok(None) => {
+                    let timeout = if rbuf.is_empty() {
+                        IDLE_TIMEOUT
+                    } else {
+                        READ_TIMEOUT
+                    };
+                    match tokio::time::timeout(timeout, stream.read(&mut tmp)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                        Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                Err(code) => {
+                    write_simple_error(&mut wbuf, code, reason(code).as_bytes());
+                    let _ = stream.write_all(&wbuf).await;
+                    return;
+                }
+            }
+        };
+
+        let need = head.body_start + head.content_length;
+        while rbuf.len() < need {
+            match tokio::time::timeout(READ_TIMEOUT, stream.read(&mut tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
+            }
+        }
+
+        let req = RequestSlice {
+            method: &rbuf[..head.method_end],
+            target: &rbuf[head.target_start..head.target_end],
+            raw_headers: &rbuf[head.headers_start..head.headers_end],
+            body: &rbuf[head.body_start..need],
+        };
+
+        dispatch_http_request(&state, req, client_addr, is_tls, &mut wbuf).await;
+
+        if stream.write_all(&wbuf).await.is_err() {
+            return;
+        }
+        if !head.keep_alive {
+            return;
+        }
+        if need == rbuf.len() {
+            rbuf.clear();
+        } else {
+            rbuf.drain(..need);
+        }
+    }
+}
+
+async fn read_chunked_tcp(
+    stream: &mut TcpStream,
+    rbuf: &mut Vec<u8>,
+    body_start: usize,
+    tmp: &mut [u8],
+) -> Result<(Vec<u8>, usize), u16> {
+    let mut out = Vec::new();
+    let mut cursor = body_start;
+    loop {
+        // Read size line
+        let size_end = loop {
+            if let Some(rel) = rbuf[cursor..].windows(2).position(|w| w == b"\r\n") {
+                break cursor + rel;
+            }
+            match tokio::time::timeout(READ_TIMEOUT, stream.read(tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(400),
+                Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
+            }
+        };
+        let line = &rbuf[cursor..size_end];
+        let hex_part = line.split(|&b| b == b';').next().unwrap_or(line);
+        let Ok(s) = std::str::from_utf8(hex_part) else {
+            return Err(400);
+        };
+        let Ok(chunk_len) = usize::from_str_radix(s.trim(), 16) else {
+            return Err(400);
+        };
+        cursor = size_end + 2;
+        if chunk_len == 0 {
+            // Trailing CRLF
+            while rbuf.len() < cursor + 2 {
+                match tokio::time::timeout(READ_TIMEOUT, stream.read(tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(400),
+                    Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            return Ok((out, cursor + 2));
+        }
+        if out.len().saturating_add(chunk_len) > MAX_BODY_BYTES {
+            return Err(413);
+        }
+        while rbuf.len() < cursor + chunk_len + 2 {
+            match tokio::time::timeout(READ_TIMEOUT, stream.read(tmp)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Err(400),
+                Ok(Ok(n)) => rbuf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        out.extend_from_slice(&rbuf[cursor..cursor + chunk_len]);
+        cursor += chunk_len + 2;
+    }
+}
+
+/// Routes and executes one parsed HTTP/1.1 request, writing the wire response into `wbuf`.
+#[inline]
+async fn dispatch_http_request(
+    state: &WorkerState,
+    req: RequestSlice<'_>,
+    client_addr: SocketAddr,
+    is_tls: bool,
+    wbuf: &mut Vec<u8>,
+) {
+    let target = req.target;
+
+    // 1. Well-known Spin endpoints (fast prefix check)
+    if target.starts_with(b"/.well-known/spin/") {
+        let path = target.split(|&b| b == b'?').next().unwrap_or(target);
+        if path == b"/.well-known/spin/health" {
+            wbuf.clear();
+            wbuf.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nOK");
+            return;
+        }
+        if path == b"/.well-known/spin/info" {
+            wbuf.clear();
+            let _ = write!(
+                wbuf,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                state.shared.app_info_json.len()
+            );
+            wbuf.extend_from_slice(&state.shared.app_info_json);
+            return;
+        }
+        write_simple_error(wbuf, 404, b"Not Found");
+        return;
+    }
+
+    // 2. Single catch-all `/...` fast path (zero routing or string allocation)
+    if let (Some(pool_rc), Some((comp_id, base_meta))) =
+        (&state.single_pool, &state.shared.single_catchall)
+    {
+        let compiled = &state.shared.components[comp_id];
+        let popped = pool_rc.borrow_mut().try_pop();
+        let inst_res = match popped {
+            Some(inst) => Ok(inst),
+            None => WorkerPool::instantiate_from(compiled).await,
+        };
+        match inst_res {
+            Ok(mut inst) => {
+                let mut meta = base_meta.clone();
+                meta.client_addr = Some(client_addr);
+                meta.is_tls = is_tls;
+                let (_status, reusable) =
+                    execute_request(compiled, &mut inst, req, meta, wbuf).await;
+                if reusable {
+                    pool_rc.borrow_mut().checkin(inst);
+                }
+            }
+            Err(err) => {
+                tracing::error!(?err, "spin-fast-http: instantiation error");
+                write_simple_error(wbuf, 500, b"Internal Server Error");
+            }
+        }
+        return;
+    }
+
+    // 3. Full Spin Router dispatch (multi-component & static_response parity)
+    let path_bytes = target.split(|&b| b == b'?').next().unwrap_or(target);
+    let Ok(path_str) = std::str::from_utf8(path_bytes) else {
+        write_simple_error(wbuf, 400, b"Bad Request");
+        return;
+    };
+
+    let Ok(route_match) = state.shared.router.route(path_str) else {
+        write_simple_error(wbuf, 404, b"Not Found");
+        return;
+    };
+
+    let lookup_key = route_match.lookup_key();
+    if let Some(sr) = state.shared.static_responses.get(lookup_key) {
+        wbuf.clear();
+        wbuf.extend_from_slice(&sr.wire);
+        return;
+    }
+
+    let TriggerLookupKey::Component(comp_id) = lookup_key else {
+        write_simple_error(wbuf, 404, b"Not Found");
+        return;
+    };
+
+    let Some(pool_rc) = state.pools.get(comp_id) else {
+        write_simple_error(wbuf, 500, b"Unknown component");
+        return;
+    };
+
+    let meta = SpinRouteMeta {
+        raw_route: Arc::from(route_match.raw_route()),
+        based_route: Arc::from(route_match.based_route()),
+        component_route: Arc::from(route_match.raw_route_or_prefix()),
+        path_info: route_match.trailing_wildcard().into_owned(),
+        client_addr: Some(client_addr),
+        is_tls,
+    };
+
+    let compiled = &state.shared.components[comp_id];
+    let popped = pool_rc.borrow_mut().try_pop();
+    let inst_res = match popped {
+        Some(inst) => Ok(inst),
+        None => WorkerPool::instantiate_from(compiled).await,
+    };
+    match inst_res {
+        Ok(mut inst) => {
+            let (_status, reusable) = execute_request(compiled, &mut inst, req, meta, wbuf).await;
+            if reusable {
+                pool_rc.borrow_mut().checkin(inst);
+            }
+        }
+        Err(err) => {
+            tracing::error!(?err, "spin-fast-http: instantiation error");
+            write_simple_error(wbuf, 500, b"Internal Server Error");
+        }
+    }
+}

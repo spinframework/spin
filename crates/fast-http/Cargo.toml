@@ -1,0 +1,26 @@
+[package]
+name = "spin-fast-http"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+aes = "0.8"
+anyhow = { workspace = true }
+bytes = { workspace = true }
+cbc = { version = "0.1", features = ["std"] }
+getrandom = "0.2"
+reqwest = { workspace = true }
+ring = "0.17"
+sha2 = { workspace = true }
+socket2 = { version = "0.5", features = ["all"] }
+spin-http-routes = { path = "../routes" }
+tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync", "macros", "signal"] }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+wasmparser = { workspace = true }
+wasmtime = { workspace = true }
+
+[lints]
+workspace = true
