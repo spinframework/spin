@@ -10,14 +10,13 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aes::Aes256;
 use bytes::Bytes;
-use cbc::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
-use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use wasmtime::{Caller, Linker, Memory, Result, StoreLimits, TypedFunc};
 
+use crate::crypto;
 use crate::extract::strip_wasi_p2_version;
+use crate::rng::{MAX_RANDOM_BYTES, WorkerRng};
 
 pub const INCOMING_REQUEST: u32 = 1;
 const REQUEST_HEADERS: u32 = 2;
@@ -30,9 +29,10 @@ const STDERR: u32 = 9;
 pub const RESPONSE_OUTPARAM: u32 = 10;
 const STDIN: u32 = 11;
 const STDOUT: u32 = 12;
+const OUTGOING_REQ_BODY_STREAM: u32 = 13;
 const TABLE_BASE: u32 = 100;
 
-const ERROR_INTERNAL: u8 = 38;
+const ERROR_HTTP_REQUEST_DENIED: u8 = 15;
 
 /// Returns true for Spin-synthesized request headers that clients must not spoof.
 #[inline]
@@ -122,6 +122,7 @@ enum Resource {
         scheme: Option<String>,
         authority: Option<String>,
         path_with_query: Option<String>,
+        #[expect(dead_code)]
         headers: HeaderPairs,
         body: Vec<u8>,
     },
@@ -199,7 +200,8 @@ pub struct Host {
     pub req_body: Vec<u8>,
     pub req_body_pos: usize,
     pub req_route_meta: SpinRouteMeta,
-    pub parsed_req_headers: Option<HeaderPairs>,
+    pub parsed_req_headers: HeaderPairs,
+    pub parsed_req_headers_ready: bool,
 
     // Per-response state (used on the non-mailbox `wasi:http` path)
     pub resp_status: u16,
@@ -208,6 +210,7 @@ pub struct Host {
     pub resp_set: bool,
     pub resp_finished: bool,
 
+    rng: WorkerRng,
     table: Table,
 }
 
@@ -231,12 +234,14 @@ impl Host {
             req_body: Vec::with_capacity(1024),
             req_body_pos: 0,
             req_route_meta: SpinRouteMeta::default(),
-            parsed_req_headers: None,
+            parsed_req_headers: Vec::with_capacity(16),
+            parsed_req_headers_ready: false,
             resp_status: 200,
             resp_headers: Vec::with_capacity(16),
             resp_body: Vec::with_capacity(4096),
             resp_set: false,
             resp_finished: false,
+            rng: WorkerRng::new_unseeded(),
             table: Table::new(),
         }
     }
@@ -261,7 +266,8 @@ impl Host {
         self.req_body.extend_from_slice(body);
         self.req_body_pos = 0;
         self.req_route_meta = meta;
-        self.parsed_req_headers = None;
+        self.parsed_req_headers.clear();
+        self.parsed_req_headers_ready = false;
         self.resp_status = 200;
         self.resp_headers.clear();
         self.resp_body.clear();
@@ -270,10 +276,11 @@ impl Host {
         self.table.clear();
     }
 
-    /// Lazily parses raw HTTP/1.1 headers + synthesizes Spin's `spin-*` headers.
+    /// Lazily parses raw HTTP/1.1 headers + synthesizes Spin's `spin-*` headers,
+    /// reusing the `parsed_req_headers` `Vec` allocation across requests.
     fn ensure_req_headers(&mut self) -> &HeaderPairs {
-        if self.parsed_req_headers.is_none() {
-            let mut pairs = Vec::with_capacity(16);
+        if !self.parsed_req_headers_ready {
+            self.parsed_req_headers.clear();
             let mut host_val: Option<String> = None;
             let mut rest = self.req_raw_headers.as_slice();
             while !rest.is_empty() {
@@ -295,7 +302,7 @@ impl Host {
                         host_val = Some(String::from_utf8_lossy(&val).into_owned());
                     }
                     if name != "connection" && !is_spin_synthetic_header(&name) {
-                        pairs.push((name, val));
+                        self.parsed_req_headers.push((name, val));
                     }
                 }
             }
@@ -308,41 +315,52 @@ impl Host {
                 };
                 let host = host_val.as_deref().unwrap_or("localhost");
                 let target = String::from_utf8_lossy(&self.req_target);
-                pairs.push((
+                self.parsed_req_headers.push((
                     "spin-full-url".into(),
                     format!("{scheme}://{host}{target}").into_bytes(),
                 ));
-                pairs.push((
+                self.parsed_req_headers.push((
                     "spin-path-info".into(),
                     self.req_route_meta.path_info.as_bytes().to_vec(),
                 ));
-                pairs.push((
+                self.parsed_req_headers.push((
                     "spin-matched-route".into(),
                     self.req_route_meta.based_route.as_bytes().to_vec(),
                 ));
-                pairs.push((
+                self.parsed_req_headers.push((
                     "spin-component-route".into(),
                     self.req_route_meta.component_route.as_bytes().to_vec(),
                 ));
-                pairs.push((
+                self.parsed_req_headers.push((
                     "spin-raw-component-route".into(),
                     self.req_route_meta.raw_route.as_bytes().to_vec(),
                 ));
-                pairs.push(("spin-base-path".into(), b"/".to_vec()));
+                self.parsed_req_headers
+                    .push(("spin-base-path".into(), b"/".to_vec()));
                 if let Some(addr) = self.req_route_meta.client_addr {
-                    pairs.push(("spin-client-addr".into(), addr.to_string().into_bytes()));
+                    let mut buf = [0u8; 64];
+                    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+                    let bytes = if write!(cursor, "{addr}").is_ok() {
+                        let len = cursor.position() as usize;
+                        buf[..len].to_vec()
+                    } else {
+                        addr.to_string().into_bytes()
+                    };
+                    self.parsed_req_headers
+                        .push(("spin-client-addr".into(), bytes));
                 }
                 for (wild_name, wild_val) in &self.req_route_meta.named_wildcards {
                     let header_name = format!(
                         "spin-path-match-{}",
                         wild_name.to_ascii_lowercase().replace('_', "-")
                     );
-                    pairs.push((header_name, wild_val.as_bytes().to_vec()));
+                    self.parsed_req_headers
+                        .push((header_name, wild_val.as_bytes().to_vec()));
                 }
             }
-            self.parsed_req_headers = Some(pairs);
+            self.parsed_req_headers_ready = true;
         }
-        self.parsed_req_headers.as_ref().unwrap()
+        &self.parsed_req_headers
     }
 
     /// Formats the buffered `wasi:http` response directly into `out`.
@@ -461,8 +479,8 @@ pub fn register_imports(
             register_wasip1(linker)?;
             continue;
         }
-        if module == "lean:crypto/v1" {
-            register_lean_crypto(linker)?;
+        if module == crypto::CRYPTO_MODULE {
+            crypto::add_to_linker(linker)?;
             continue;
         }
         let Some(base) = strip_wasi_p2_version(module) else {
@@ -781,9 +799,14 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
     linker.func_wrap(
         m,
         "[method]outgoing-body.write",
-        |mut c: Caller<'_, Host>, _h: u32, ret: u32| -> Result<()> {
+        |mut c: Caller<'_, Host>, h: u32, ret: u32| -> Result<()> {
+            let stream_h = if h == RESPONSE_BODY {
+                RESPONSE_BODY_STREAM
+            } else {
+                OUTGOING_REQ_BODY_STREAM
+            };
             mem_write_u8(&mut c, ret, 0)?; // Ok
-            mem_write_u32(&mut c, ret + 4, RESPONSE_BODY_STREAM)
+            mem_write_u32(&mut c, ret + 4, stream_h)
         },
     )?;
 
@@ -791,8 +814,10 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
     linker.func_wrap(
         m,
         "[static]outgoing-body.finish",
-        |mut c: Caller<'_, Host>, _h: u32, _t_opt: u32, _t_h: u32, ret: u32| -> Result<()> {
-            c.data_mut().resp_finished = true;
+        |mut c: Caller<'_, Host>, h: u32, _t_opt: u32, _t_h: u32, ret: u32| -> Result<()> {
+            if h == RESPONSE_BODY {
+                c.data_mut().resp_finished = true;
+            }
             mem_write_u8(&mut c, ret, 0) // Ok
         },
     )?;
@@ -1009,16 +1034,18 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
                         headers,
                         body,
                     });
+                    // `error-code` has 8-byte alignment (u64 variants), so every wrapping
+                    // `option` / `result` aligns its payload to an 8-byte boundary.
                     mem_write_u8(&mut c, ret, 1)?; // Some
-                    mem_write_u8(&mut c, ret + 4, 0)?; // Ok (outer)
-                    mem_write_u8(&mut c, ret + 8, 0)?; // Ok (inner)
-                    mem_write_u32(&mut c, ret + 16, resp_h)
+                    mem_write_u8(&mut c, ret + 8, 0)?; // Ok (outer result)
+                    mem_write_u8(&mut c, ret + 16, 0)?; // Ok (inner result)
+                    mem_write_u32(&mut c, ret + 24, resp_h)
                 }
                 Some(Err(code)) => {
                     mem_write_u8(&mut c, ret, 1)?; // Some
-                    mem_write_u8(&mut c, ret + 4, 0)?; // Ok (outer)
-                    mem_write_u8(&mut c, ret + 8, 1)?; // Err (inner)
-                    mem_write_u8(&mut c, ret + 16, code)
+                    mem_write_u8(&mut c, ret + 8, 0)?; // Ok (outer result)
+                    mem_write_u8(&mut c, ret + 16, 1)?; // Err (inner result)
+                    mem_write_u8(&mut c, ret + 24, code)
                 }
             }
         },
@@ -1373,60 +1400,15 @@ fn register_http_outgoing(linker: &mut Linker<Host>, m: &str) -> Result<()> {
          _opt_h: u32,
          ret: u32|
          -> Result<()> {
-            let Some(Resource::OutgoingRequest {
-                method,
-                scheme,
-                authority,
-                path_with_query,
-                headers,
-                body,
-            }) = c.data_mut().table.remove(req_h)
-            else {
-                mem_write_u8(&mut c, ret, 1)?;
-                mem_write_u8(&mut c, ret + 8, ERROR_INTERNAL)?;
-                return Ok(());
-            };
-            let scheme = scheme.unwrap_or_else(|| "https".into());
-            let authority = authority.unwrap_or_default();
-            let pq = path_with_query.unwrap_or_else(|| "/".into());
-            let url = format!("{scheme}://{authority}{pq}");
-
-            let client = c
-                .data_mut()
-                .outbound_client
-                .get_or_insert_with(reqwest::Client::new)
-                .clone();
-            let pending = Arc::new(PendingOutbound::default());
-            let pending_task = Arc::clone(&pending);
-
-            tokio::task::spawn_local(async move {
-                let res = async {
-                    let method = reqwest::Method::from_bytes(method.as_bytes())
-                        .map_err(|_| ERROR_INTERNAL)?;
-                    let mut rb = client.request(method, &url);
-                    for (k, v) in headers {
-                        rb = rb.header(k, v);
-                    }
-                    if !body.is_empty() {
-                        rb = rb.body(body);
-                    }
-                    let resp = rb.send().await.map_err(|_| ERROR_INTERNAL)?;
-                    let status = resp.status().as_u16();
-                    let resp_headers: HeaderPairs = resp
-                        .headers()
-                        .iter()
-                        .map(|(k, v)| (k.as_str().to_owned(), v.as_bytes().to_vec()))
-                        .collect();
-                    let bytes = resp.bytes().await.map_err(|_| ERROR_INTERNAL)?;
-                    Ok((status, resp_headers, bytes))
-                }
-                .await;
-                if let Ok(mut g) = pending_task.outcome.lock() {
-                    *g = Some(res);
-                }
-                pending_task.notify.notify_waiters();
+            // Components with non-empty `allowed_outbound_hosts` fall back to Spin's
+            // FactorsExecutor; on the fast path no outbound hosts are permitted.
+            // Return an already-resolved `future-incoming-response` containing
+            // `ErrorCode::HttpRequestDenied` to match Spin's `OutboundHttpFactor` behavior.
+            let _ = c.data_mut().table.remove(req_h);
+            let pending = Arc::new(PendingOutbound {
+                outcome: std::sync::Mutex::new(Some(Err(ERROR_HTTP_REQUEST_DENIED))),
+                notify: tokio::sync::Notify::new(),
             });
-
             let fut_h = c
                 .data_mut()
                 .table
@@ -1889,23 +1871,47 @@ fn register_wall_clock(linker: &mut Linker<Host>, m: &str) -> Result<()> {
     Ok(())
 }
 
+fn fill_guest_random(c: &mut Caller<'_, Host>, ptr: u32, len: usize) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let mem = c
+        .data()
+        .memory
+        .ok_or_else(|| wasmtime::format_err!("guest memory not initialized"))?;
+    let start = ptr as usize;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| wasmtime::format_err!("random_get address overflow"))?;
+    let (data, host) = mem.data_and_store_mut(c);
+    let slice = data
+        .get_mut(start..end)
+        .ok_or_else(|| wasmtime::format_err!("random_get out of bounds"))?;
+    host.rng
+        .fill_bytes(slice)
+        .map_err(|e| wasmtime::format_err!("worker rng failed: {e}"))
+}
+
 fn register_random(linker: &mut Linker<Host>, m: &str, needs_async: bool) -> Result<()> {
-    linker.func_wrap(m, "get-random-u64", || -> u64 {
-        let mut buf = [0u8; 8];
-        let _ = getrandom::getrandom(&mut buf);
-        u64::from_le_bytes(buf)
-    })?;
+    linker.func_wrap(
+        m,
+        "get-random-u64",
+        |mut c: Caller<'_, Host>| -> Result<u64> {
+            c.data_mut()
+                .rng
+                .next_u64()
+                .map_err(|e| wasmtime::format_err!("worker rng failed: {e}"))
+        },
+    )?;
     if needs_async {
         linker.func_wrap_async(
             m,
             "get-random-bytes",
             |mut c: Caller<'_, Host>, (len, ret): (u64, u32)| {
                 Box::new(async move {
-                    let n = (len as usize).min(64 * 1024);
-                    let mut buf = vec![0u8; n];
-                    let _ = getrandom::getrandom(&mut buf);
+                    let n = len.min(MAX_RANDOM_BYTES) as usize;
                     let ptr = guest_alloc_async(&mut c, n as u32, 1).await?;
-                    mem_write(&mut c, ptr, &buf)?;
+                    fill_guest_random(&mut c, ptr, n)?;
                     mem_write_u32(&mut c, ret, ptr)?;
                     mem_write_u32(&mut c, ret + 4, n as u32)
                 })
@@ -1916,11 +1922,9 @@ fn register_random(linker: &mut Linker<Host>, m: &str, needs_async: bool) -> Res
             m,
             "get-random-bytes",
             |mut c: Caller<'_, Host>, len: u64, ret: u32| -> Result<()> {
-                let n = (len as usize).min(64 * 1024);
-                let mut buf = vec![0u8; n];
-                let _ = getrandom::getrandom(&mut buf);
+                let n = len.min(MAX_RANDOM_BYTES) as usize;
                 let ptr = guest_alloc_sync(&mut c, n as u32, 1)?;
-                mem_write(&mut c, ptr, &buf)?;
+                fill_guest_random(&mut c, ptr, n)?;
                 mem_write_u32(&mut c, ret, ptr)?;
                 mem_write_u32(&mut c, ret + 4, n as u32)
             },
@@ -1930,22 +1934,25 @@ fn register_random(linker: &mut Linker<Host>, m: &str, needs_async: bool) -> Res
 }
 
 fn register_insecure_random(linker: &mut Linker<Host>, m: &str, needs_async: bool) -> Result<()> {
-    linker.func_wrap(m, "get-insecure-random-u64", || -> u64 {
-        let mut buf = [0u8; 8];
-        let _ = getrandom::getrandom(&mut buf);
-        u64::from_le_bytes(buf)
-    })?;
+    linker.func_wrap(
+        m,
+        "get-insecure-random-u64",
+        |mut c: Caller<'_, Host>| -> Result<u64> {
+            c.data_mut()
+                .rng
+                .next_u64()
+                .map_err(|e| wasmtime::format_err!("worker rng failed: {e}"))
+        },
+    )?;
     if needs_async {
         linker.func_wrap_async(
             m,
             "get-insecure-random-bytes",
             |mut c: Caller<'_, Host>, (len, ret): (u64, u32)| {
                 Box::new(async move {
-                    let n = (len as usize).min(64 * 1024);
-                    let mut buf = vec![0u8; n];
-                    let _ = getrandom::getrandom(&mut buf);
+                    let n = len.min(MAX_RANDOM_BYTES) as usize;
                     let ptr = guest_alloc_async(&mut c, n as u32, 1).await?;
-                    mem_write(&mut c, ptr, &buf)?;
+                    fill_guest_random(&mut c, ptr, n)?;
                     mem_write_u32(&mut c, ret, ptr)?;
                     mem_write_u32(&mut c, ret + 4, n as u32)
                 })
@@ -1956,11 +1963,9 @@ fn register_insecure_random(linker: &mut Linker<Host>, m: &str, needs_async: boo
             m,
             "get-insecure-random-bytes",
             |mut c: Caller<'_, Host>, len: u64, ret: u32| -> Result<()> {
-                let n = (len as usize).min(64 * 1024);
-                let mut buf = vec![0u8; n];
-                let _ = getrandom::getrandom(&mut buf);
+                let n = len.min(MAX_RANDOM_BYTES) as usize;
                 let ptr = guest_alloc_sync(&mut c, n as u32, 1)?;
-                mem_write(&mut c, ptr, &buf)?;
+                fill_guest_random(&mut c, ptr, n)?;
                 mem_write_u32(&mut c, ret, ptr)?;
                 mem_write_u32(&mut c, ret + 4, n as u32)
             },
@@ -1974,9 +1979,13 @@ fn register_insecure_seed(linker: &mut Linker<Host>, m: &str) -> Result<()> {
         m,
         "insecure-seed",
         |mut c: Caller<'_, Host>, ret: u32| -> Result<()> {
-            let mut buf = [0u8; 16];
-            let _ = getrandom::getrandom(&mut buf);
-            mem_write(&mut c, ret, &buf)
+            let (lo, hi) = c
+                .data_mut()
+                .rng
+                .next_u128_pair()
+                .map_err(|e| wasmtime::format_err!("worker rng failed: {e}"))?;
+            mem_write_u64(&mut c, ret, lo)?;
+            mem_write_u64(&mut c, ret + 8, hi)
         },
     )?;
     Ok(())
@@ -2220,9 +2229,7 @@ fn register_wasip1(linker: &mut Linker<Host>) -> Result<()> {
         m,
         "random_get",
         |mut c: Caller<'_, Host>, ptr: u32, len: u32| -> Result<u32> {
-            let mut buf = vec![0u8; len as usize];
-            let _ = getrandom::getrandom(&mut buf);
-            mem_write(&mut c, ptr, &buf)?;
+            fill_guest_random(&mut c, ptr, len as usize)?;
             Ok(0)
         },
     )?;
@@ -2263,82 +2270,5 @@ fn register_wasip1(linker: &mut Linker<Host>) -> Result<()> {
     linker.func_wrap(m, "proc_exit", |code: u32| -> Result<()> {
         wasmtime::bail!("guest proc_exit({code})")
     })?;
-    Ok(())
-}
-
-fn register_lean_crypto(linker: &mut Linker<Host>) -> Result<()> {
-    let m = "lean:crypto/v1";
-    linker.func_wrap(
-        m,
-        "sha256",
-        |mut c: Caller<'_, Host>, in_p: u32, in_l: u32, out_p: u32| -> Result<u32> {
-            let data = mem_read_vec(&c, in_p, in_l)?;
-            let digest = Sha256::digest(&data);
-            mem_write(&mut c, out_p, &digest)?;
-            Ok(32)
-        },
-    )?;
-    linker.func_wrap(
-        m,
-        "hmac_sha256",
-        |mut c: Caller<'_, Host>, kp: u32, kl: u32, dp: u32, dl: u32, out_p: u32| -> Result<u32> {
-            let key = mem_read_vec(&c, kp, kl)?;
-            let data = mem_read_vec(&c, dp, dl)?;
-            let mac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key);
-            let tag = ring::hmac::sign(&mac_key, &data);
-            mem_write(&mut c, out_p, tag.as_ref())?;
-            Ok(32)
-        },
-    )?;
-    linker.func_wrap(
-        m,
-        "aes256_cbc_encrypt",
-        |mut c: Caller<'_, Host>,
-         kp: u32,
-         ivp: u32,
-         ptp: u32,
-         ptl: u32,
-         out_p: u32,
-         out_cap: u32|
-         -> Result<i32> {
-            let key = mem_read_vec(&c, kp, 32)?;
-            let iv = mem_read_vec(&c, ivp, 16)?;
-            let pt = mem_read_vec(&c, ptp, ptl)?;
-            let enc = cbc::Encryptor::<Aes256>::new_from_slices(&key, &iv)
-                .map_err(|_| wasmtime::format_err!("invalid aes key/iv"))?;
-            let ct = enc.encrypt_padded_vec_mut::<Pkcs7>(&pt);
-            if ct.len() > out_cap as usize {
-                return Ok(-1);
-            }
-            mem_write(&mut c, out_p, &ct)?;
-            Ok(ct.len() as i32)
-        },
-    )?;
-    linker.func_wrap(
-        m,
-        "aes256_cbc_decrypt",
-        |mut c: Caller<'_, Host>,
-         kp: u32,
-         ivp: u32,
-         ctp: u32,
-         ctl: u32,
-         out_p: u32,
-         out_cap: u32|
-         -> Result<i32> {
-            let key = mem_read_vec(&c, kp, 32)?;
-            let iv = mem_read_vec(&c, ivp, 16)?;
-            let ct = mem_read_vec(&c, ctp, ctl)?;
-            let dec = cbc::Decryptor::<Aes256>::new_from_slices(&key, &iv)
-                .map_err(|_| wasmtime::format_err!("invalid aes key/iv"))?;
-            let Ok(pt) = dec.decrypt_padded_vec_mut::<Pkcs7>(&ct) else {
-                return Ok(-1);
-            };
-            if pt.len() > out_cap as usize {
-                return Ok(-1);
-            }
-            mem_write(&mut c, out_p, &pt)?;
-            Ok(pt.len() as i32)
-        },
-    )?;
     Ok(())
 }

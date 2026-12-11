@@ -364,10 +364,22 @@ impl<F: RuntimeFactors> HttpServer<F> {
             let Some(app_comp) = self.trigger_app.app().get_component(comp_id) else {
                 return Ok(None);
             };
-            // Fall back if the component mounts host files or composes component dependencies.
+            // Fall back if the component mounts host files, composes component dependencies,
+            // or declares any allowed outbound hosts (which require Spin's OutboundHttpFactor).
+            let has_outbound_hosts =
+                ["allowed_outbound_hosts", "allowed_http_hosts"]
+                    .iter()
+                    .any(|k| {
+                        app_comp
+                            .locked
+                            .metadata
+                            .get(*k)
+                            .is_some_and(|v| v.as_array().is_none_or(|arr| !arr.is_empty()))
+                    });
             if app_comp.files().next().is_some()
                 || !app_comp.locked.dependencies.is_empty()
                 || !app_comp.locked.trigger_dependencies.is_empty()
+                || has_outbound_hosts
             {
                 return Ok(None);
             }

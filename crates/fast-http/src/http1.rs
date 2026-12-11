@@ -11,16 +11,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use socket2::{Domain, Protocol, Socket, Type};
 use spin_http_routes::{Router, TriggerLookupKey};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 
+use crate::compress;
+use crate::h2;
 use crate::imports::{SpinRouteMeta, reason};
-use crate::mailbox::write_simple_error;
+use crate::mailbox::{push_status_line, write_simple_error};
 use crate::pool::{CompiledComponent, GuestInstance, RequestSlice, WorkerPool, execute_request};
-use crate::wasip3::{P3WorkerPool, WasiP3Compiled, execute_wasip3};
+use crate::wasip3::{P3ExecResult, P3WorkerPool, WasiP3Compiled, execute_wasip3};
+
+/// Result of dispatching one HTTP request: either buffered in `wbuf` or streaming chunks.
+pub(crate) enum DispatchOutcome {
+    Buffered,
+    Streaming {
+        status: u16,
+        headers: Vec<(String, Vec<u8>)>,
+        rx: mpsc::Receiver<Bytes>,
+    },
+}
 
 /// A compiled component entry for the fast HTTP engine (core WASIp2/mailbox or WASIp3).
 pub enum CompiledEntry {
@@ -70,7 +84,7 @@ pub struct SharedApp {
 }
 
 /// Per-worker thread-local pool map (`!Send`, zero locking).
-struct WorkerState {
+pub(crate) struct WorkerState {
     shared: Arc<SharedApp>,
     pools: HashMap<String, Rc<RefCell<WorkerPool>>>,
     p3_pools: HashMap<String, Rc<RefCell<P3WorkerPool>>>,
@@ -80,6 +94,8 @@ struct WorkerState {
     hot_single: RefCell<Option<GuestInstance>>,
     /// Coarse monotonic seconds counter ticked once per second on this worker (avoids per-request timer wheel ops).
     coarse_secs: Cell<u64>,
+    /// Opt-in gzip compression (`SPIN_FAST_HTTP_COMPRESS=1`).
+    compress_enabled: bool,
 }
 
 impl WorkerState {
@@ -110,6 +126,9 @@ impl WorkerState {
             .single_catchall
             .as_ref()
             .and_then(|(id, _)| p3_pools.get(id).cloned());
+        let compress_enabled = std::env::var("SPIN_FAST_HTTP_COMPRESS")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
         Self {
             shared,
             pools,
@@ -118,6 +137,7 @@ impl WorkerState {
             single_p3_pool,
             hot_single: RefCell::new(None),
             coarse_secs: Cell::new(0),
+            compress_enabled,
         }
     }
 
@@ -297,7 +317,11 @@ async fn accept_loop(
                 if let Ok(Ok(tls_stream)) =
                     tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await
                 {
-                    serve_generic_conn(tls_stream, client_addr, true, state).await;
+                    if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2") {
+                        h2::serve_h2(tls_stream, client_addr, true, state).await;
+                    } else {
+                        serve_generic_conn(tls_stream, client_addr, true, state).await;
+                    }
                 }
             } else {
                 serve_tcp_conn(stream, client_addr, state).await;
@@ -457,15 +481,41 @@ fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
 async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: Rc<WorkerState>) {
     let mut rbuf = Vec::<u8>::with_capacity(16 * 1024);
     let mut wbuf = Vec::<u8>::with_capacity(16 * 1024);
+    let mut coalesce_buf = Vec::<u8>::new();
     let mut idle_sleep = pin!(tokio::time::sleep(IDLE_TIMEOUT));
     let mut last_timer_reset = state.coarse_secs.get();
+    let mut first_request = true;
 
     loop {
         // Parse request head
         let head = loop {
+            if first_request && !rbuf.is_empty() && rbuf[0] == b'P' {
+                let cmp_len = rbuf.len().min(h2::H2_PREFACE.len());
+                if rbuf[..cmp_len] == h2::H2_PREFACE[..cmp_len] {
+                    if rbuf.len() >= h2::H2_PREFACE.len() {
+                        h2::serve_h2(h2::PrefixedIo::new(rbuf, stream), client_addr, false, state)
+                            .await;
+                        return;
+                    }
+                    // Wait for the rest of the 24-byte h2c preface before deciding.
+                    match tokio::time::timeout(READ_TIMEOUT, stream.read_buf(&mut rbuf)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                        Ok(Ok(_)) => continue,
+                    }
+                }
+            }
             match parse_head(&rbuf) {
                 Ok(Some(h)) => break h,
                 Ok(None) => {
+                    if !coalesce_buf.is_empty() {
+                        if write_all_fast_tcp(&mut stream, &coalesce_buf)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        coalesce_buf.clear();
+                    }
                     if rbuf.capacity() - rbuf.len() < 4096 {
                         rbuf.reserve(8192);
                     }
@@ -491,12 +541,29 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
                     }
                 }
                 Err(code) => {
+                    if !coalesce_buf.is_empty() {
+                        let _ = write_all_fast_tcp(&mut stream, &coalesce_buf).await;
+                        coalesce_buf.clear();
+                    }
                     write_simple_error(&mut wbuf, code, reason(code).as_bytes());
                     let _ = stream.write_all(&wbuf).await;
                     return;
                 }
             }
         };
+
+        // Flush coalesced responses before sending 100-continue or waiting on a request body.
+        if !coalesce_buf.is_empty()
+            && (head.chunked || rbuf.len() < head.body_start + head.content_length)
+        {
+            if write_all_fast_tcp(&mut stream, &coalesce_buf)
+                .await
+                .is_err()
+            {
+                return;
+            }
+            coalesce_buf.clear();
+        }
 
         // Acknowledge Expect: 100-continue before waiting for the request body.
         if head.expect_continue
@@ -546,11 +613,49 @@ async fn serve_tcp_conn(mut stream: TcpStream, client_addr: SocketAddr, state: R
             body: chunked_body.as_deref().unwrap_or(&rbuf[body_slice_range]),
         };
 
-        dispatch_http_request(&state, req, client_addr, false, &mut wbuf).await;
+        first_request = false;
+        let outcome =
+            dispatch_http_request_outcome(&state, req, client_addr, false, &mut wbuf).await;
 
-        // Fast-path write: try non-blocking write first before awaiting
-        if let Err(()) = write_all_fast_tcp(&mut stream, &wbuf).await {
-            return;
+        match outcome {
+            DispatchOutcome::Buffered => {
+                let has_pipelined = head.keep_alive && consumed < rbuf.len();
+                if has_pipelined && coalesce_buf.len() + wbuf.len() < 64 * 1024 {
+                    coalesce_buf.extend_from_slice(&wbuf);
+                } else if !coalesce_buf.is_empty() {
+                    coalesce_buf.extend_from_slice(&wbuf);
+                    if write_all_fast_tcp(&mut stream, &coalesce_buf)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    coalesce_buf.clear();
+                } else if write_all_fast_tcp(&mut stream, &wbuf).await.is_err() {
+                    return;
+                }
+            }
+            DispatchOutcome::Streaming {
+                status,
+                headers,
+                rx,
+            } => {
+                if !coalesce_buf.is_empty() {
+                    if write_all_fast_tcp(&mut stream, &coalesce_buf)
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    coalesce_buf.clear();
+                }
+                if write_streaming_http1(&mut stream, status, &headers, rx, &mut wbuf)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }
 
         if !head.keep_alive {
@@ -657,10 +762,24 @@ async fn serve_generic_conn<S: AsyncRead + AsyncWrite + Unpin>(
             body: chunked_body.as_deref().unwrap_or(&rbuf[body_slice_range]),
         };
 
-        dispatch_http_request(&state, req, client_addr, is_tls, &mut wbuf).await;
-
-        if stream.write_all(&wbuf).await.is_err() {
-            return;
+        match dispatch_http_request_outcome(&state, req, client_addr, is_tls, &mut wbuf).await {
+            DispatchOutcome::Buffered => {
+                if stream.write_all(&wbuf).await.is_err() {
+                    return;
+                }
+            }
+            DispatchOutcome::Streaming {
+                status,
+                headers,
+                rx,
+            } => {
+                if write_streaming_http1(&mut stream, status, &headers, rx, &mut wbuf)
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }
         if !head.keep_alive {
             return;
@@ -763,15 +882,72 @@ async fn read_chunked<S: AsyncRead + Unpin>(
     }
 }
 
-/// Routes and executes one parsed HTTP/1.1 request, writing the wire response into `wbuf`.
+/// Streams an HTTP/1.1 `Transfer-Encoding: chunked` response incrementally as chunks arrive.
+async fn write_streaming_http1<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: u16,
+    headers: &[(String, Vec<u8>)],
+    mut rx: mpsc::Receiver<Bytes>,
+    wbuf: &mut Vec<u8>,
+) -> Result<(), ()> {
+    wbuf.clear();
+    push_status_line(wbuf, status);
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding") {
+            continue;
+        }
+        wbuf.extend_from_slice(k.as_bytes());
+        wbuf.extend_from_slice(b": ");
+        wbuf.extend_from_slice(v);
+        wbuf.extend_from_slice(b"\r\n");
+    }
+    wbuf.extend_from_slice(b"transfer-encoding: chunked\r\n\r\n");
+    stream.write_all(wbuf).await.map_err(|_| ())?;
+    stream.flush().await.map_err(|_| ())?;
+
+    while let Some(chunk) = rx.recv().await {
+        if chunk.is_empty() {
+            continue;
+        }
+        wbuf.clear();
+        let _ = write!(wbuf, "{:x}\r\n", chunk.len());
+        wbuf.extend_from_slice(&chunk);
+        wbuf.extend_from_slice(b"\r\n");
+        stream.write_all(wbuf).await.map_err(|_| ())?;
+        stream.flush().await.map_err(|_| ())?;
+    }
+
+    stream.write_all(b"0\r\n\r\n").await.map_err(|_| ())?;
+    stream.flush().await.map_err(|_| ())
+}
+
+/// Routes and executes one parsed HTTP request, returning either a buffered wire response in `wbuf`
+/// or an incremental streaming response.
 #[inline]
-async fn dispatch_http_request(
+pub(crate) async fn dispatch_http_request_outcome(
     state: &WorkerState,
     req: RequestSlice<'_>,
     client_addr: SocketAddr,
     is_tls: bool,
     wbuf: &mut Vec<u8>,
-) {
+) -> DispatchOutcome {
+    let method = req.method;
+    let raw_headers = req.raw_headers;
+    let outcome = dispatch_http_request_inner(state, req, client_addr, is_tls, wbuf).await;
+    if state.compress_enabled && matches!(outcome, DispatchOutcome::Buffered) {
+        compress::maybe_compress_http1_response(method, raw_headers, wbuf);
+    }
+    outcome
+}
+
+#[inline]
+async fn dispatch_http_request_inner(
+    state: &WorkerState,
+    req: RequestSlice<'_>,
+    client_addr: SocketAddr,
+    is_tls: bool,
+    wbuf: &mut Vec<u8>,
+) -> DispatchOutcome {
     let target = req.target;
 
     // 1. Well-known Spin endpoints (fast prefix check)
@@ -780,7 +956,7 @@ async fn dispatch_http_request(
         if path == b"/.well-known/spin/health" {
             wbuf.clear();
             wbuf.extend_from_slice(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nOK");
-            return;
+            return DispatchOutcome::Buffered;
         }
         if path == b"/.well-known/spin/info" {
             wbuf.clear();
@@ -790,10 +966,10 @@ async fn dispatch_http_request(
                 state.shared.app_info_json.len()
             );
             wbuf.extend_from_slice(&state.shared.app_info_json);
-            return;
+            return DispatchOutcome::Buffered;
         }
         write_simple_error(wbuf, 404, b"Not Found");
-        return;
+        return DispatchOutcome::Buffered;
     }
 
     // 2. Single catch-all `/...` fast path (zero routing, zero Arc clone, zero fiber when sync!)
@@ -817,7 +993,7 @@ async fn dispatch_http_request(
                             if !reusable {
                                 *slot = None;
                             }
-                            return;
+                            return DispatchOutcome::Buffered;
                         }
                     }
                     match WorkerPool::instantiate_from(compiled).await {
@@ -839,7 +1015,7 @@ async fn dispatch_http_request(
                             write_simple_error(wbuf, 500, b"Internal Server Error");
                         }
                     }
-                    return;
+                    return DispatchOutcome::Buffered;
                 }
                 if let Some(pool_rc) = &state.single_pool {
                     let popped = pool_rc.borrow_mut().try_pop();
@@ -863,7 +1039,7 @@ async fn dispatch_http_request(
                             write_simple_error(wbuf, 500, b"Internal Server Error");
                         }
                     }
-                    return;
+                    return DispatchOutcome::Buffered;
                 }
             }
             CompiledEntry::WasiP3(compiled) => {
@@ -875,7 +1051,7 @@ async fn dispatch_http_request(
                     };
                     match inst_res {
                         Ok(mut inst) => {
-                            let (_status, reusable) = execute_wasip3(
+                            match execute_wasip3(
                                 compiled,
                                 &mut inst,
                                 req,
@@ -884,9 +1060,25 @@ async fn dispatch_http_request(
                                 is_tls,
                                 wbuf,
                             )
-                            .await;
-                            if reusable {
-                                pool_rc.borrow_mut().checkin(inst);
+                            .await
+                            {
+                                P3ExecResult::Buffered(_status, reusable) => {
+                                    if reusable {
+                                        pool_rc.borrow_mut().checkin(inst);
+                                    }
+                                    return DispatchOutcome::Buffered;
+                                }
+                                P3ExecResult::Streaming {
+                                    status,
+                                    headers,
+                                    rx,
+                                } => {
+                                    return DispatchOutcome::Streaming {
+                                        status,
+                                        headers,
+                                        rx,
+                                    };
+                                }
                             }
                         }
                         Err(err) => {
@@ -894,7 +1086,7 @@ async fn dispatch_http_request(
                             write_simple_error(wbuf, 500, b"Internal Server Error");
                         }
                     }
-                    return;
+                    return DispatchOutcome::Buffered;
                 }
             }
         }
@@ -904,24 +1096,24 @@ async fn dispatch_http_request(
     let path_bytes = target.split(|&b| b == b'?').next().unwrap_or(target);
     let Ok(path_str) = std::str::from_utf8(path_bytes) else {
         write_simple_error(wbuf, 400, b"Bad Request");
-        return;
+        return DispatchOutcome::Buffered;
     };
 
     let Ok(route_match) = state.shared.router.route(path_str) else {
         write_simple_error(wbuf, 404, b"Not Found");
-        return;
+        return DispatchOutcome::Buffered;
     };
 
     let lookup_key = route_match.lookup_key();
     if let Some(sr) = state.shared.static_responses.get(lookup_key) {
         wbuf.clear();
         wbuf.extend_from_slice(&sr.wire);
-        return;
+        return DispatchOutcome::Buffered;
     }
 
     let TriggerLookupKey::Component(comp_id) = lookup_key else {
         write_simple_error(wbuf, 404, b"Not Found");
-        return;
+        return DispatchOutcome::Buffered;
     };
 
     let meta = SpinRouteMeta {
@@ -940,14 +1132,14 @@ async fn dispatch_http_request(
 
     let Some(entry) = state.shared.components.get(comp_id) else {
         write_simple_error(wbuf, 500, b"Unknown component");
-        return;
+        return DispatchOutcome::Buffered;
     };
 
     match entry {
         CompiledEntry::Core(compiled) => {
             let Some(pool_rc) = state.pools.get(comp_id) else {
                 write_simple_error(wbuf, 500, b"Unknown component");
-                return;
+                return DispatchOutcome::Buffered;
             };
             let popped = pool_rc.borrow_mut().try_pop();
             let inst_res = match popped {
@@ -971,7 +1163,7 @@ async fn dispatch_http_request(
         CompiledEntry::WasiP3(compiled) => {
             let Some(pool_rc) = state.p3_pools.get(comp_id) else {
                 write_simple_error(wbuf, 500, b"Unknown component");
-                return;
+                return DispatchOutcome::Buffered;
             };
             let popped = pool_rc.borrow_mut().try_pop();
             let inst_res = match popped {
@@ -980,11 +1172,25 @@ async fn dispatch_http_request(
             };
             match inst_res {
                 Ok(mut inst) => {
-                    let (_status, reusable) =
-                        execute_wasip3(compiled, &mut inst, req, &meta, client_addr, is_tls, wbuf)
-                            .await;
-                    if reusable {
-                        pool_rc.borrow_mut().checkin(inst);
+                    match execute_wasip3(compiled, &mut inst, req, &meta, client_addr, is_tls, wbuf)
+                        .await
+                    {
+                        P3ExecResult::Buffered(_status, reusable) => {
+                            if reusable {
+                                pool_rc.borrow_mut().checkin(inst);
+                            }
+                        }
+                        P3ExecResult::Streaming {
+                            status,
+                            headers,
+                            rx,
+                        } => {
+                            return DispatchOutcome::Streaming {
+                                status,
+                                headers,
+                                rx,
+                            };
+                        }
                     }
                 }
                 Err(err) => {
@@ -994,4 +1200,5 @@ async fn dispatch_http_request(
             }
         }
     }
+    DispatchOutcome::Buffered
 }

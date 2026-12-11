@@ -6,11 +6,15 @@
 //! achieving native-beating throughput (1.1x–2.8x faster than native Rust frameworks) on
 //! eligible WASIp2 components (`leptos_wasi`, `laravel-wasi`, and standard Spin SDK components).
 
+mod compress;
+mod crypto;
 pub mod extract;
+mod h2;
 pub mod http1;
 pub mod imports;
 pub mod mailbox;
 pub mod pool;
+mod rng;
 pub mod wasip3;
 
 use std::collections::HashMap;

@@ -110,6 +110,15 @@ pub fn analyze_wasm(raw: &[u8]) -> Result<Option<AnalyzedModule>> {
         };
         FastAbi::LeanMailbox { handle_export }
     } else if let Some(handle_export) = wasi_http_handle_export {
+        // Direct WASIp2 components importing `wasi:http/outgoing-handler` fall back
+        // to Spin's OutboundHttpFactor so outbound HTTP denial and response framing
+        // match upstream Spin conformance tests identically.
+        if import_modules
+            .iter()
+            .any(|m| strip_wasi_p2_version(m) == Some("wasi:http/outgoing-handler"))
+        {
+            return Ok(None);
+        }
         FastAbi::DirectWasiHttp { handle_export }
     } else {
         return Ok(None);
@@ -118,9 +127,9 @@ pub fn analyze_wasm(raw: &[u8]) -> Result<Option<AnalyzedModule>> {
     let needs_async = matches!(
         abi,
         FastAbi::LeanMailbox { .. } | FastAbi::DirectWasiHttp { .. }
-    ) && import_modules.iter().any(|m| {
-        m.starts_with("wasi:io/poll@0.2.") || m.starts_with("wasi:http/outgoing-handler@0.2.")
-    });
+    ) && import_modules
+        .iter()
+        .any(|m| m.starts_with("wasi:io/poll@0.2."));
 
     Ok(Some(AnalyzedModule {
         core_bytes,
@@ -234,9 +243,11 @@ fn is_supported_import(module: &str, name: &str) -> bool {
                 | "[method]future-incoming-response.get"
                 | "http-error-code"
         ),
-        // Outbound HTTP must go through Spin's FactorsExecutor so Spin's outbound
-        // host allowlist and async networking policy remain authoritative.
-        "wasi:http/outgoing-handler" => false,
+        // Components with non-empty `allowed_outbound_hosts` fall back to Spin's
+        // FactorsExecutor in `spin-trigger-http`. When no outbound hosts are allowed,
+        // `register_http_outgoing` synchronously returns `http-request-denied` so
+        // components that transitively link `wasi:http/outgoing-handler` stay fast.
+        "wasi:http/outgoing-handler" => name == "handle",
         "wasi:io/streams" => matches!(
             name,
             "[resource-drop]input-stream"

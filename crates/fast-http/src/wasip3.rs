@@ -112,6 +112,25 @@ impl P3Body {
     }
 }
 
+enum P3Outcome {
+    Buffered(u16, HeaderMap, P3Body),
+    Streaming {
+        status: u16,
+        headers: HeaderMap,
+        rx: mpsc::Receiver<Bytes>,
+    },
+}
+
+/// Public result of executing a WASIp3 request: either buffered into `out` or streaming chunks.
+pub enum P3ExecResult {
+    Buffered(u16, bool),
+    Streaming {
+        status: u16,
+        headers: Vec<(String, Vec<u8>)>,
+        rx: mpsc::Receiver<Bytes>,
+    },
+}
+
 struct P3WorkItem {
     method: Method,
     scheme: Scheme,
@@ -119,7 +138,7 @@ struct P3WorkItem {
     path_and_query: Option<PathAndQuery>,
     headers: HeaderMap,
     body: Bytes,
-    reply: oneshot::Sender<Result<(u16, HeaderMap, P3Body)>>,
+    reply: oneshot::Sender<Result<P3Outcome>>,
 }
 
 /// Handle to a persistent `LocalSet` actor running a single long-lived
@@ -193,7 +212,7 @@ impl P3WorkerPool {
                                 body,
                                 reply,
                             } = item;
-                            let outcome = handle_one_p3(
+                            let failed = handle_one_p3(
                                 accessor,
                                 &service,
                                 method,
@@ -202,10 +221,9 @@ impl P3WorkerPool {
                                 path_and_query,
                                 headers,
                                 body,
+                                reply,
                             )
                             .await;
-                            let failed = outcome.is_err();
-                            let _ = reply.send(outcome);
                             if failed {
                                 return;
                             }
@@ -234,6 +252,20 @@ impl P3WorkerPool {
     }
 }
 
+fn is_streaming_response(headers: &HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/event-stream")
+        })
+}
+
+/// Returns `true` if the actor encountered an error and should retire its `Store`.
 #[allow(clippy::too_many_arguments)]
 async fn handle_one_p3(
     accessor: &Accessor<P3Host>,
@@ -244,7 +276,8 @@ async fn handle_one_p3(
     path_and_query: Option<PathAndQuery>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<(u16, HeaderMap, P3Body)> {
+    reply: oneshot::Sender<Result<P3Outcome>>,
+) -> bool {
     let p3_req = accessor.with(|mut store| {
         let field_map =
             wasmtime_wasi_http::FieldMap::new_immutable(store.data_mut().http().hooks, headers);
@@ -260,23 +293,87 @@ async fn handle_one_p3(
         p3_req
     });
 
-    let resp = service
-        .handle(accessor, p3_req)
-        .await
-        .map_err(|e| anyhow!("wasip3 handle trap: {e:?}"))?
-        .map_err(|e| anyhow!("wasip3 handler error: {e:?}"))?;
-    let http_resp = accessor
-        .with(|mut store| resp.into_http(store.as_context_mut(), async { Ok(()) }))
-        .map_err(|e| anyhow!("wasip3 into_http: {e:?}"))?;
+    let resp = match service.handle(accessor, p3_req).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let _ = reply.send(Err(anyhow!("wasip3 handler error: {e:?}")));
+            return true;
+        }
+        Err(e) => {
+            let _ = reply.send(Err(anyhow!("wasip3 handle trap: {e:?}")));
+            return true;
+        }
+    };
+    let http_resp =
+        match accessor.with(|mut store| resp.into_http(store.as_context_mut(), async { Ok(()) })) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = reply.send(Err(anyhow!("wasip3 into_http: {e:?}")));
+                return true;
+            }
+        };
     let (parts, mut resp_body) = http_resp.into_parts();
+    if is_streaming_response(&parts.headers) {
+        // Bounded channel applies backpressure to slow SSE readers, and `closed()` wakes
+        // immediately if a subscriber disconnects while the stream is idle.
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(16);
+        if reply
+            .send(Ok(P3Outcome::Streaming {
+                status: parts.status.as_u16(),
+                headers: parts.headers,
+                rx: chunk_rx,
+            }))
+            .is_err()
+        {
+            return false;
+        }
+        loop {
+            let next_frame = tokio::select! {
+                biased;
+                _ = chunk_tx.closed() => break,
+                frame = resp_body.frame() => frame,
+            };
+            let Some(frame) = next_frame else {
+                break;
+            };
+            match frame {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                        && chunk_tx.send(data).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(?e, "wasip3 streaming body frame error");
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     let mut p3_body = P3Body::Empty;
     while let Some(frame) = resp_body.frame().await {
-        let frame = frame.map_err(|e| anyhow!("wasip3 body frame: {e:?}"))?;
-        if let Ok(data) = frame.into_data() {
-            p3_body.push(data);
+        match frame {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data() {
+                    p3_body.push(data);
+                }
+            }
+            Err(e) => {
+                let _ = reply.send(Err(anyhow!("wasip3 body frame: {e:?}")));
+                return true;
+            }
         }
     }
-    Ok((parts.status.as_u16(), parts.headers, p3_body))
+    let _ = reply.send(Ok(P3Outcome::Buffered(
+        parts.status.as_u16(),
+        parts.headers,
+        p3_body,
+    )));
+    false
 }
 
 pub fn compile_wasip3(wasm_bytes: &[u8], cfg: ComponentPoolConfig) -> Result<Arc<WasiP3Compiled>> {
@@ -412,7 +509,7 @@ pub async fn execute_wasip3(
     client_addr: SocketAddr,
     is_tls: bool,
     out: &mut Vec<u8>,
-) -> (u16, bool) {
+) -> P3ExecResult {
     out.clear();
     let method = Method::from_bytes(req.method).unwrap_or(Method::GET);
     let scheme = if is_tls { Scheme::HTTPS } else { Scheme::HTTP };
@@ -526,7 +623,7 @@ pub async fn execute_wasip3(
     if send_failed {
         inst.retire().await;
         write_p3_error(out, 500, b"Internal Server Error");
-        return (500, false);
+        return P3ExecResult::Buffered(500, false);
     }
 
     let res = reply_rx.await;
@@ -534,7 +631,7 @@ pub async fn execute_wasip3(
     let reusable = inst.uses < compiled.max_reuse_count;
 
     match res {
-        Ok(Ok((status, resp_headers, p3_body))) => {
+        Ok(Ok(P3Outcome::Buffered(status, resp_headers, p3_body))) => {
             if !reusable {
                 inst.retire().await;
             }
@@ -556,19 +653,37 @@ pub async fn execute_wasip3(
             push_u64_decimal(out, body_bytes.len() as u64);
             out.extend_from_slice(b"\r\n\r\n");
             out.extend_from_slice(body_bytes);
-            (status, reusable)
+            P3ExecResult::Buffered(status, reusable)
+        }
+        Ok(Ok(P3Outcome::Streaming {
+            status,
+            headers: resp_headers,
+            rx,
+        })) => {
+            // Do not return this instance to the pool while the actor is still streaming;
+            // dropping `tx` ensures the actor exits cleanly once the stream finishes.
+            inst.tx.take();
+            let headers = resp_headers
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.as_bytes().to_vec()))
+                .collect();
+            P3ExecResult::Streaming {
+                status,
+                headers,
+                rx,
+            }
         }
         Ok(Err(err)) => {
             inst.retire().await;
             tracing::error!(?err, "spin-fast-http: wasip3 request error");
             write_p3_error(out, 500, b"Internal Server Error");
-            (500, false)
+            P3ExecResult::Buffered(500, false)
         }
         Err(_) => {
             inst.retire().await;
             tracing::error!("spin-fast-http: wasip3 actor exited unexpectedly");
             write_p3_error(out, 500, b"Internal Server Error");
-            (500, false)
+            P3ExecResult::Buffered(500, false)
         }
     }
 }

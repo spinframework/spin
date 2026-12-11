@@ -10,9 +10,12 @@ aes = "0.8"
 anyhow = { workspace = true }
 bytes = { workspace = true }
 cbc = { version = "0.1", features = ["std"] }
+flate2 = { workspace = true }
 getrandom = "0.2"
 http = { workspace = true }
 http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
 memchr = "2"
 reqwest = { workspace = true }
 ring = "0.17"

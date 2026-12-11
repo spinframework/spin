@@ -225,3 +225,6 @@ blocks_in_conditions = "allow"
 [[bin]]
 name = "spin"
 path = "src/bin/spin.rs"
+
+[profile.release.package.spin-fast-http]
+codegen-units = 1
