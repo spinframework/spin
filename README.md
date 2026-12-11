@@ -24,7 +24,7 @@ applications and how to get started.
 
 ## Benchmarks
 
-This fork includes `spin-fast-http`, a share-nothing per-core `SO_REUSEPORT` HTTP engine with warm Wasmtime pooling, AOT `.cwasm` caching, Mailbox v2, standard WASIp2/WASIp3, `lean:crypto/v1`, HTTP/2 (`h2`/`h2c`), gzip compression, SSE streaming, and fast-path SQLite with pooled in-proc `rusqlite` connections — while preserving full `spin.toml`, Spin SDK, and SpinKube compatibility (`SPIN_DISABLE_FAST_HTTP=1` falls back to Stock Spin).
+This fork includes `spin-fast-http`, a share-nothing per-core `SO_REUSEPORT` HTTP engine with warm Wasmtime pooling, AOT `.cwasm` caching, Mailbox v2, standard WASIp2/WASIp3, `lean:crypto/v1`, HTTP/2 (`h2`/`h2c`), gzip compression, SSE streaming, fast-path Variables, Key-Value (WAL + pooled readers), SQLite (WAL + pooled `rusqlite`), PostgreSQL, MySQL (per-DSN `mysql_async::Pool`), Outbound Redis (shared `MultiplexedConnection`), Outbound HTTP, and concurrent Redis trigger dispatch — while preserving full `spin.toml`, Spin SDK, and SpinKube compatibility (`SPIN_DISABLE_FAST_HTTP=1` falls back to Stock Spin).
 
 All results below were measured on an 8-vCPU Linux host with **4 dedicated server vCPUs (`taskset -c 0-3`)** and **4 separate load-generator vCPUs (`taskset -c 4-7`)**, `oha -z 5s -c 64`, 100% HTTP 200.
 
@@ -48,6 +48,21 @@ Every runtime serves identical responses from the same `shared-todo` crate (`axu
 | **Leptos SSR — WASIp2** | 27.1k req/s | 5.6k req/s | **26.8k req/s** *(27.3k peak)* | **4.77x** | 0.99x *(parity)* |
 | **Laravel-WASI Inertia SSR — WASIp2** *(8.5 KB)* | 42.6k req/s | 1.42k req/s | **35.0k req/s** | **24.7x** | 0.82x |
 | **Laravel-WASI Inertia SSR — WASIp3** *(8.5 KB)* | 42.6k req/s | 9.6k req/s | **18.7k req/s** | **1.95x** | 0.44x |
+
+### 3. Spin Features: Before vs After ([`benchmarks/features-rust/`](./benchmarks/features-rust/))
+
+Same 4vCPU vs 4vCPU harness (`oha -z 5s -c 64`, 100% HTTP 200; Redis trigger: 10,000 pipelined `PUBLISH` messages). Run `./benchmarks/features-rust/run.sh` to reproduce.
+
+| Spin Feature | Native Rust (`axum`) | Stock Spin | Before (Unoptimized) | **After (Optimized)** | Speedup vs Before |
+|---|---:|---:|---:|---:|---:|
+| **Variables** (`GET /variables`) | 303.2k req/s | 10.9k req/s | 12.5k req/s *(fallback)* | **75.2k req/s** *(fast WASIp3)* | **6.0x** |
+| **Key-Value** (`GET /kv`) | 74.7k req/s | 11.7k req/s | 10.8k req/s *(fallback)* | **32.4k req/s** *(fast WASIp3 + WAL readers)* | **3.0x** |
+| **SQLite** (`GET /sqlite`) | 41.7k req/s | 1.7k req/s | 14.6k req/s *(fast WASIp3)* | **15.9k req/s** *(fast WASIp3 + WAL/mmap)* | **1.09x** *(9.4x Stock)* |
+| **PostgreSQL** (`GET /pg`) | 26.7k req/s | 1.85k req/s | 1.92k req/s *(fallback)* | **7.39k req/s** *(fast WASIp3)* | **3.85x** |
+| **MySQL** (`GET /mysql`) | 19.8k req/s | 35 req/s | 244 req/s *(no pooling)* | **6.63k req/s** *(fast WASIp3 + pool)* | **27.2x** |
+| **Outbound Redis** (`GET /redis`) | 122.2k req/s | 1.58k req/s | 1.66k req/s *(no pooling)* | **35.3k req/s** *(fast WASIp3 + mux)* | **21.3x** |
+| **Outbound HTTP** (`GET /outbound-http`) | 85.1k req/s | 1.70k req/s | 1.70k req/s *(fallback)* | **18.4k req/s** *(fast WASIp3)* | **10.8x** |
+| **Redis Trigger** (`bench:trigger`, 10k msgs) | — | 3.42k msg/s | 3.42k msg/s *(serial)* | **21.1k msg/s** *(cached + concurrent)* | **6.18x** |
 
 ## Getting started
 

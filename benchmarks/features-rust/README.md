@@ -8,6 +8,7 @@ Reproducible before/after benchmark suite covering Spin's core capabilities:
 - **MySQL** (`GET /mysql`)
 - **Outbound Redis** (`GET /redis`)
 - **Outbound HTTP** (`GET /outbound-http`)
+- **Redis Trigger** (`bench:trigger` pub/sub -> `INCR`)
 
 ## Run
 
@@ -51,3 +52,11 @@ Same harness (4 server vCPUs `0-3` vs 4 load-gen vCPUs `4-7`, `oha -z 5s -c 64`,
 | **MySQL** (`GET /mysql`) | 19.8k req/s | 244 req/s *(fallback, no pooling)* | **6.63k req/s** *(fast WASIp3 + pool)* | **27.2x** *(24.2x Stock)* | **8.47ms / 27.41ms** *(was 84.0ms p99)* |
 | **Outbound Redis** (`GET /redis`) | 122.2k req/s | 1.66k req/s *(fallback, no pooling)* | **35.3k req/s** *(fast WASIp3 + mux)* | **21.3x** *(21.3x Stock)* | **1.68ms / 4.39ms** *(was 42.0ms p50)* |
 | **Outbound HTTP** (`GET /outbound-http`) | 85.1k req/s | 1.70k req/s *(fallback)* | **18.4k req/s** *(fast WASIp3)* | **10.8x** *(11.2x Stock)* | **3.10ms / 10.37ms** *(was 41.1ms p50)* |
+
+## Batch 3 Results (Before vs After — Redis Trigger)
+
+10,000 pipelined `PUBLISH` messages on `bench:trigger` (4 server vCPUs `0-3` vs 4 load-gen vCPUs `4-7`), handler `INCR`s `bench:redis_trigger_count` in Redis:
+
+| Feature | Before (Serial + Per-Msg Export Lookup) | After (Cached `HandlerType` + Bounded Concurrency) | Speedup |
+|---|---:|---:|---:|
+| **Redis Trigger** (`bench:trigger`, 10k msgs) | 3.42k msg/s *(2.93s)* | **21.1k msg/s** *(0.47s)* | **6.18x** |

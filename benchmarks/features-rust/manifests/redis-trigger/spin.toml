@@ -1,0 +1,16 @@
+spin_manifest_version = 2
+
+[application]
+name = "feat-redis-trigger-bench"
+version = "0.1.0"
+
+[application.trigger.redis]
+address = "redis://127.0.0.1:56379"
+
+[[trigger.redis]]
+channel = "bench:trigger"
+component = "feat-redis-trigger"
+
+[component.feat-redis-trigger]
+source = "../../components/target/wasm32-wasip2/release/feat_redis_trigger.wasm"
+allowed_outbound_hosts = ["redis://127.0.0.1:56379"]

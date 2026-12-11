@@ -7,6 +7,7 @@ members = [
     "feat-pg",
     "feat-mysql",
     "feat-redis",
+    "feat-redis-trigger",
     "feat-outbound-http",
 ]
 

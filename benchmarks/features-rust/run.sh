@@ -126,4 +126,74 @@ bench_spin_mode() {
 bench_spin_mode "Stock Spin" 1 39410
 bench_spin_mode "Fast Spin (Current Main)" 0 39420
 
+bench_redis_trigger() {
+  local mode_name="$1"
+  local max_conc="$2"
+  echo ""
+  echo "================ $mode_name (Redis Trigger) ================"
+  if [ -n "$max_conc" ]; then
+    SPIN_REDIS_MAX_CONCURRENCY="$max_conc" run_pin "$SERVER_CPUS" "$SPIN_BIN" up \
+      -f "$DIR/manifests/redis-trigger/spin.toml" >"$LOG_DIR/spin_redis_trigger_${max_conc}.log" 2>&1 &
+  else
+    run_pin "$SERVER_CPUS" "$SPIN_BIN" up \
+      -f "$DIR/manifests/redis-trigger/spin.toml" >"$LOG_DIR/spin_redis_trigger_default.log" 2>&1 &
+  fi
+  local pid=$!
+  sleep 2
+  run_pin "$LOAD_CPUS" python3 - <<'PY'
+import socket, time
+
+N = 10000
+s = socket.create_connection(("127.0.0.1", 56379))
+
+def cmd(*args):
+    buf = f"*{len(args)}\r\n".encode()
+    for a in args:
+        b = a.encode() if isinstance(a, str) else a
+        buf += f"${len(b)}\r\n".encode() + b + b"\r\n"
+    s.sendall(buf)
+
+def read_int_reply(sock, count):
+    data = b""
+    lines = 0
+    while lines < count:
+        chunk = sock.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+        lines = data.count(b"\r\n")
+
+pipe = b"".join(f"*3\r\n$7\r\nPUBLISH\r\n$13\r\nbench:trigger\r\n$6\r\nwarmup\r\n".encode() for _ in range(100))
+s.sendall(pipe)
+read_int_reply(s, 100)
+time.sleep(0.5)
+
+cmd("SET", "bench:redis_trigger_count", "0")
+s.recv(1024)
+
+t0 = time.perf_counter()
+pipe = b"".join(
+    f"*3\r\n$7\r\nPUBLISH\r\n$13\r\nbench:trigger\r\n${len(f'msg-{i}')}\r\nmsg-{i}\r\n".encode()
+    for i in range(N)
+)
+s.sendall(pipe)
+read_int_reply(s, N)
+
+while True:
+    cmd("GET", "bench:redis_trigger_count")
+    resp = s.recv(1024)
+    parts = resp.split(b"\r\n")
+    if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) >= N:
+        t1 = time.perf_counter()
+        print(f"  Redis Trigger: {N} msgs in {t1 - t0:.4f}s => {N / (t1 - t0):.1f} msg/s")
+        break
+    time.sleep(0.002)
+PY
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+
+bench_redis_trigger "Serial Redis Trigger (SPIN_REDIS_MAX_CONCURRENCY=1)" 1
+bench_redis_trigger "Concurrent Redis Trigger (Default)" ""
+
 kill "$UPSTREAM_PID" 2>/dev/null || true
