@@ -292,8 +292,24 @@ pub async fn execute_wasip3(
     if let Ok(v) = HeaderValue::from_str(&meta.component_route) {
         headers.insert(HeaderName::from_static("spin-component-route"), v);
     }
+    headers.insert(
+        HeaderName::from_static("spin-base-path"),
+        HeaderValue::from_static("/"),
+    );
     if let Ok(v) = HeaderValue::from_str(&client_addr.to_string()) {
         headers.insert(HeaderName::from_static("spin-client-addr"), v);
+    }
+    for (wild_name, wild_val) in &meta.named_wildcards {
+        let header_name = format!(
+            "spin-path-match-{}",
+            wild_name.to_ascii_lowercase().replace('_', "-")
+        );
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(header_name.as_bytes()),
+            HeaderValue::from_str(wild_val),
+        ) {
+            headers.insert(hn, hv);
+        }
     }
 
     let field_map =

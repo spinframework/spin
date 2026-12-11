@@ -115,6 +115,7 @@ impl FastHttpServer {
                 based_route: Arc::clone(&r),
                 component_route: r,
                 path_info: String::new(),
+                named_wildcards: Vec::new(),
                 client_addr: None,
                 is_tls: cfg.tls_acceptor.is_some(),
             };

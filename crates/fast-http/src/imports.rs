@@ -37,16 +37,17 @@ const ERROR_INTERNAL: u8 = 38;
 /// Returns true for Spin-synthesized request headers that clients must not spoof.
 #[inline]
 pub(crate) fn is_spin_synthetic_header(name: &str) -> bool {
-    matches!(
-        name,
-        "spin-full-url"
-            | "spin-path-info"
-            | "spin-matched-route"
-            | "spin-component-route"
-            | "spin-raw-component-route"
-            | "spin-base-path"
-            | "spin-client-addr"
-    )
+    name.starts_with("spin-path-match-")
+        || matches!(
+            name,
+            "spin-full-url"
+                | "spin-path-info"
+                | "spin-matched-route"
+                | "spin-component-route"
+                | "spin-raw-component-route"
+                | "spin-base-path"
+                | "spin-client-addr"
+        )
 }
 
 type HeaderPairs = Vec<(String, Vec<u8>)>;
@@ -100,6 +101,7 @@ pub struct SpinRouteMeta {
     pub based_route: Arc<str>,
     pub component_route: Arc<str>,
     pub path_info: String,
+    pub named_wildcards: Vec<(String, String)>,
     pub client_addr: Option<SocketAddr>,
     pub is_tls: bool,
 }
@@ -328,6 +330,13 @@ impl Host {
                 pairs.push(("spin-base-path".into(), b"/".to_vec()));
                 if let Some(addr) = self.req_route_meta.client_addr {
                     pairs.push(("spin-client-addr".into(), addr.to_string().into_bytes()));
+                }
+                for (wild_name, wild_val) in &self.req_route_meta.named_wildcards {
+                    let header_name = format!(
+                        "spin-path-match-{}",
+                        wild_name.to_ascii_lowercase().replace('_', "-")
+                    );
+                    pairs.push((header_name, wild_val.as_bytes().to_vec()));
                 }
             }
             self.parsed_req_headers = Some(pairs);

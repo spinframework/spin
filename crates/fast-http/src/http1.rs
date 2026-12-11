@@ -929,6 +929,11 @@ async fn dispatch_http_request(
         based_route: Arc::from(route_match.based_route()),
         component_route: Arc::from(route_match.raw_route_or_prefix()),
         path_info: route_match.trailing_wildcard().into_owned(),
+        named_wildcards: route_match
+            .named_wildcards()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
         client_addr: Some(client_addr),
         is_tls,
     };
