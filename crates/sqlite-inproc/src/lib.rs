@@ -103,7 +103,7 @@ impl InProcConnection {
                     AuthAction::Pragma {
                         pragma_name,
                         pragma_value: Some(_),
-                    } if pragma_name.eq_ignore_ascii_case("hard_heap_limit") => Authorization::Deny,
+                    } if is_unsafe_pragma(pragma_name) => Authorization::Deny,
                     _ => Authorization::Allow,
                 }
             }))
@@ -367,6 +367,19 @@ impl From<SqliteErrorConv> for sqlite::Error {
     fn from(value: SqliteErrorConv) -> Self {
         value.0
     }
+}
+
+const UNSAFE_PRAGMAS: &[&str] = &[
+    "data_store_directory",
+    "hard_heap_limit",
+    "soft_heap_limit",
+    "temp_store_directory",
+];
+
+fn is_unsafe_pragma(pragma_name: &str) -> bool {
+    UNSAFE_PRAGMAS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(pragma_name))
 }
 
 #[cfg(test)]
