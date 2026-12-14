@@ -82,7 +82,7 @@ impl OciLoader {
                     .as_str()
                     .try_into()
                     .context("invalid locked app layer digest")?;
-                let wasm_path = cache.wasm_path(&digest);
+                let wasm_path = cache.wasm_file(&digest)?;
                 Ok(ExecutableArtifact::Package(wasm_path))
             }
         }
