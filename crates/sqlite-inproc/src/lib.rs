@@ -80,6 +80,16 @@ impl InProcConnection {
         }
         .map_err(|e| sqlite::Error::Io(e.to_string()))?;
 
+        // fts3_tokenizer() reads and installs raw native pointers when given bound
+        // parameters, which guests control. It must be removed from the connection
+        // rather than denied by the authorizer, because some contexts (e.g. CHECK
+        // constraints on TEMP tables) are compiled without consulting the authorizer.
+        for n_arg in [1, 2] {
+            connection
+                .remove_function("fts3_tokenizer", n_arg)
+                .map_err(|e| sqlite::Error::Io(e.to_string()))?;
+        }
+
         let allow_attach_file = self.allow_attach_file;
         connection
             .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
@@ -458,6 +468,63 @@ mod test {
             .expect("query should have succeeded");
         let err = discard_rows(res).await;
         assert!(err.is_ok());
+    }
+
+    fn assert_function_missing(err: &rusqlite::Error) {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no such function") || msg.contains("unknown function"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn fts3_tokenizer_is_unavailable() {
+        let conn = InProcConnection::new(InProcDatabaseLocation::InMemory, false).unwrap();
+        let conn = conn.db_connection().unwrap();
+        let conn = conn.lock().unwrap();
+
+        // Leak attempt: one-arg form with a bound parameter returns a module pointer.
+        let err = conn
+            .query_row("SELECT fts3_tokenizer(?)", ["simple"], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .unwrap_err();
+        assert_function_missing(&err);
+
+        // Install attempt: two-arg form with bound parameters registers a pointer.
+        let err = conn
+            .execute(
+                "SELECT fts3_tokenizer(?, ?)",
+                rusqlite::params!["fake", vec![0u8; 8]],
+            )
+            .unwrap_err();
+        assert_function_missing(&err);
+
+        // Authorizer-bypass route: CHECK constraint added to a TEMP table.
+        let err = conn
+            .execute_batch(
+                "CREATE TEMP TABLE t(a);
+                 ALTER TABLE t ADD COLUMN b CHECK (fts3_tokenizer('simple') IS NOT NULL);
+                 INSERT INTO t(a) VALUES (1);",
+            )
+            .unwrap_err();
+        assert_function_missing(&err);
+
+        // FTS itself still works with built-in tokenizers.
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE docs USING fts4(body, tokenize=porter);
+             INSERT INTO docs(body) VALUES ('hello world');",
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM docs WHERE docs MATCH 'hello'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
     }
 
     #[test]
