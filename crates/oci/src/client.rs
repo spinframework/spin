@@ -268,6 +268,8 @@ impl Client {
         let oci_config =
             oci_client::client::Config::oci_v1_from_config_file(oci_config_file, None)?;
         let manifest = OciImageManifest::build(&layers, &oci_config, annotations);
+        let expected_digest =
+            canonical_json_digest(&manifest).context("failed to serialise OCI manifest")?;
 
         let response = self
             .oci
@@ -278,8 +280,18 @@ impl Client {
 
         tracing::info!("Pushed {:?}", response);
 
-        let digest = digest_from_url(&response);
-        Ok(digest)
+        let reported_digest = digest_from_url(&response);
+
+        // If the registry reported an incorrect digest, we don't want to trust it
+        if let Some(reported) = reported_digest.as_ref()
+            && reported != &expected_digest
+        {
+            anyhow::bail!(
+                "pushed manifest digest was {expected_digest}, but registry reported digest {reported}"
+            );
+        }
+
+        Ok(reported_digest)
     }
 
     /// Assemble ImageLayers for a locked application using the provided
@@ -920,6 +932,23 @@ pub async fn unpack_archive_layer(
         }
     }
     Ok(())
+}
+
+fn canonical_json_digest<T: serde::Serialize>(value: &T) -> anyhow::Result<String> {
+    use ::sha2::Digest;
+
+    let mut hasher = ::sha2::Sha256::new();
+
+    // We must use the exact same format as oci-client does when sending
+    // the value to the registry - in this case canonical JSON.
+    let mut serialiser =
+        serde_json::Serializer::with_formatter(&mut hasher, olpc_cjson::CanonicalFormatter::new());
+    value
+        .serialize(&mut serialiser)
+        .context("failed to get canonical JSON")?;
+
+    let digest = hasher.finalize();
+    Ok(format!("sha256:{digest:x}"))
 }
 
 fn digest_from_url(manifest_url: &str) -> Option<String> {
@@ -1991,5 +2020,35 @@ mod test {
             assert_eq!(std::fs::metadata(&path)?.permissions().mode(), expected);
         }
         Ok(())
+    }
+
+    #[test]
+    fn oci_manifest_canonical_json_digest_matches_expected() {
+        let layer = ImageLayer::new(b"hello".to_vec(), DATA_MEDIATYPE.to_string(), None);
+        let config = oci_client::client::Config::new(
+            b"{}".to_vec(),
+            oci_client::manifest::IMAGE_CONFIG_MEDIA_TYPE.to_string(),
+            None,
+        );
+        let annotations = BTreeMap::from([
+            ("b".to_string(), "2".to_string()),
+            ("a".to_string(), "1".to_string()),
+        ]);
+        let manifest = OciImageManifest::build(&[layer], &config, Some(annotations));
+
+        // The bytes oci-client puts on the wire: canonical JSON (sorted keys, no whitespace)...
+        let canonical = concat!(
+            r#"{"annotations":{"a":"1","b":"2"},"#,
+            r#""config":{"digest":"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","mediaType":"application/vnd.oci.image.config.v1+json","size":2},"#,
+            r#""layers":[{"digest":"sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","mediaType":"application/vnd.wasm.content.layer.v1+data","size":5}],"#,
+            r#""schemaVersion":2}"#,
+        );
+        // ...and the expected digest of those canonical bytes
+        let expected = ContentDigest::from_content(canonical.as_bytes());
+
+        assert_eq!(
+            expected.to_string(),
+            canonical_json_digest(&manifest).unwrap()
+        );
     }
 }
