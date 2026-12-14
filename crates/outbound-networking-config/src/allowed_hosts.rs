@@ -615,12 +615,15 @@ pub struct OutboundUrl {
 impl OutboundUrl {
     /// Parses a URL.
     ///
-    /// If parsing `url` fails, `{scheme}://` is prepended to `url` and parsing is tried again.
+    /// If parsing `url` fails because `url` has no scheme, `{scheme}://` is
+    /// prepended to `url` and parsing is tried again. (If `url` *does* have a scheme
+    /// and parsing fails, then there is no retry.)
     pub fn parse(url: impl Into<String>, scheme: &str) -> anyhow::Result<Self> {
         let url = url.into();
 
         let parsed = match url::Url::parse(&url) {
             Ok(url) if url.has_host() => Ok(url),
+            first_try if has_scheme(&url) => first_try.map_err(|e| e.into()),
             first_try => {
                 let second_try: anyhow::Result<url::Url> = format!("{scheme}://{url}")
                     .as_str()
@@ -686,6 +689,19 @@ fn parse_service_chaining_host(host: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn has_scheme(url: &str) -> bool {
+    // Like `url::Url::parse`, ignore ASCII tabs and newlines.
+    let url = url.replace(['\t', '\n', '\r'], "");
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+
+    let is_scheme_like = !scheme.contains(['/', '?', '#']); // TODO: could be stricter?
+    let is_path_like = rest.starts_with('/');
+
+    is_scheme_like && is_path_like
 }
 
 #[cfg(test)]
@@ -1507,5 +1523,45 @@ mod test {
         expect_not_okay("crimes.spin.internal:pass@example.com")?;
 
         Ok(())
+    }
+
+    #[test]
+    fn parse_url_does_not_retry_url_with_scheme() {
+        for url in [
+            "allowed.com://forbidden.com:x/",
+            "127.0.0.1://forbidden.com/",
+            "127.0.0.1:\t//forbidden.com/",
+            "http://[::ffff:127.0.0.1%0]:8080/",
+            "https://example.com:port/",
+            "unix:///path/to/socket",
+            "unix:/path/to/socket",
+        ] {
+            assert!(OutboundUrl::parse(url, "https").is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn parse_url_retries_url_without_scheme() {
+        for (url, host, port) in [
+            ("localhost:6379", "localhost", Some(6379)),
+            ("127.0.0.1:6379", "127.0.0.1", Some(6379)),
+            ("[::1]:6379", "[::1]", Some(6379)),
+            ("example.com", "example.com", None),
+            (
+                "user:password@example.com:6379/0",
+                "example.com",
+                Some(6379),
+            ),
+            (
+                "example.com:6379/?next=redis://other",
+                "example.com",
+                Some(6379),
+            ),
+        ] {
+            let parsed = OutboundUrl::parse(url, "redis").expect(url);
+            assert_eq!("redis", parsed.scheme, "{url}");
+            assert_eq!(host, parsed.host, "{url}");
+            assert_eq!(port, parsed.port, "{url}");
+        }
     }
 }
