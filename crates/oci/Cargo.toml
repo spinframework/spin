@@ -24,6 +24,7 @@ futures-util = { workspace = true }
 itertools = { workspace = true }
 # TODO: can align on semver here and in crates/environments when the next, post-0.17.0 release is available
 oci-client = { git = "https://github.com/oras-project/rust-oci-client", rev = "49c409df9a544f2d02ae4ae6a5fd8510ec74f438", default-features = false, features = ["native-tls"] }
+olpc-cjson = "0.1"
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

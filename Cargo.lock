@@ -9802,6 +9802,7 @@ dependencies = [
  "futures-util",
  "itertools 0.15.0",
  "oci-client 0.17.0",
+ "olpc-cjson",
  "reqwest 0.12.28",
  "reqwest 0.13.4",
  "serde",
