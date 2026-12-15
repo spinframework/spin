@@ -631,10 +631,20 @@ impl Client {
                 async move {
                     let digest = digest?; // inside the async because we need the map closure to be Future<Result> not Result<Future>
 
-                    // Skip pulling if the digest already exists in the wasm or data directories.
-                    if this.cache.wasm_file(&digest).is_ok()
-                        || this.cache.data_file(&digest).is_ok()
-                    {
+                    // Skip pulling if the digest already exists in the appropriate directory (and,
+                    // for archives, is unpacked).
+                    let is_cached = match layer.media_type.as_str() {
+                        WASM_LAYER_MEDIA_TYPE | WASM_LAYER_MEDIA_TYPE_WKG => {
+                            this.cache.wasm_file(&digest).is_ok()
+                        }
+                        ARCHIVE_MEDIATYPE => {
+                            this.cache.data_file(&digest).is_ok()
+                                && !this.cache.is_archive_pending(&digest)
+                        }
+                        _ => this.cache.data_file(&digest).is_ok(),
+                    };
+
+                    if is_cached {
                         tracing::debug!("Layer {} already exists in cache", &layer.digest);
                         return anyhow::Ok(());
                     }
@@ -891,6 +901,9 @@ pub async fn unpack_archive_layer(
     bytes: impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Unpin,
     digest: &spin_common::sha256::ContentDigest,
 ) -> Result<()> {
+    // Mark the archive as not yet unpacked (do this before caching the archive so
+    // that if this fails we don't get an unmarked archive in the cache).
+    cache.mark_archive_pending(digest).await?;
     // Write archive layer to cache as usual
     cache.write_data_stream(bytes, digest).await?;
 
@@ -919,6 +932,17 @@ pub async fn unpack_archive_layer(
             }
         }
     }
+
+    // Unpacking is complete so we can remove the pending marker.
+    // An error here should *not* block the pull - it just means we will
+    // redundantly re-pull and re-unpack next time.
+    if let Err(e) = cache.unmark_archive_pending(digest).await {
+        tracing::warn!(
+            "Failed to delete archive pending marker for {}: {e}",
+            digest.as_ref()
+        );
+    }
+
     Ok(())
 }
 
@@ -1990,6 +2014,79 @@ mod test {
             let expected = std::fs::metadata(&reference)?.permissions().mode();
             assert_eq!(std::fs::metadata(&path)?.permissions().mode(), expected);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn if_unpacking_archive_fails_then_the_cache_entry_is_marked_pending()
+    -> anyhow::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let cache = Cache::new(Some(temp_dir.path().to_owned())).await?;
+
+        let fake_archive = b"Not a tarball!";
+
+        let digest = ContentDigest::from_content(fake_archive);
+        let bytes = Box::pin(stream::once(async {
+            Ok(bytes::Bytes::from_static(fake_archive))
+        }));
+
+        unpack_archive_layer(&cache, bytes, &digest)
+            .await
+            .expect_err("unpack non-tar should fail");
+        assert!(cache.data_file(&digest).is_ok());
+        assert!(cache.is_archive_pending(&digest));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn if_unpacking_archive_succeeds_then_the_cache_entry_is_not_marked_pending()
+    -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let content = b"My asset".to_vec();
+        let content_digest = ContentDigest::from_content(&content);
+
+        let archive = {
+            // This block constructs a tarball in memory
+            let gz = async_compression::tokio::write::GzipEncoder::new(Vec::new());
+            let mut builder = tokio_tar::Builder::new(gz);
+
+            let mut header = tokio_tar::Header::new_gnu();
+            header.set_size(content.len().try_into().unwrap());
+            header.set_cksum();
+            builder
+                .append_data(
+                    &mut header,
+                    "biscuits",
+                    tokio::io::BufReader::new(&content[..]),
+                )
+                .await?;
+
+            builder.finish().await?;
+
+            let mut archive = builder.into_inner().await?;
+            archive.shutdown().await?;
+            archive.into_inner()
+        };
+
+        let temp_dir = tempfile::tempdir()?;
+        let cache = Cache::new(Some(temp_dir.path().to_owned())).await?;
+
+        let digest = ContentDigest::from_content(&archive);
+        let bytes = Box::pin(stream::once(async {
+            Ok(bytes::Bytes::from_owner(archive))
+        }));
+
+        unpack_archive_layer(&cache, bytes, &digest)
+            .await
+            .expect("unpack tar should succeed");
+        assert!(cache.data_file(&digest).is_ok());
+        assert!(!cache.is_archive_pending(&digest));
+
+        assert!(cache.data_file(&content_digest).is_ok());
+        assert!(std::fs::read(cache.data_path(&content_digest))? == content);
+
         Ok(())
     }
 }

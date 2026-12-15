@@ -175,6 +175,44 @@ impl Cache {
 
         Ok(())
     }
+
+    /// Places a file alongside an OCI archive data file path to indicate that
+    /// the archive has not yet been unpacked.
+    /// This allows a puller to distinguish the case of "we pulled the
+    /// archive and unpacked it and now everything is in the cache" from
+    /// "we pulled the archive but something went wrong while unpacking so
+    /// please re-unpack even though the archive itself is present in the cache."
+    ///
+    /// Call [Cache::unmark_archive_pending] to remove the mark once
+    /// processing is complete and the cache contents can be relied on.
+    pub async fn mark_archive_pending(&self, digest: &ContentDigest) -> Result<()> {
+        self.ensure_dirs().await?;
+        let guard_path = self.pending_path(digest);
+        tokio::fs::write(&guard_path, b"processing incomplete").await?;
+        Ok(())
+    }
+
+    /// Removes the "archive pending" guard file - see [Cache::mark_archive_pending].
+    pub async fn unmark_archive_pending(&self, digest: &ContentDigest) -> Result<()> {
+        let guard_path = self.pending_path(digest);
+        match tokio::fs::remove_file(&guard_path).await {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == tokio::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Indicates if the cache entry has an "archive pending" guard file - see
+    /// [Cache::mark_archive_pending].
+    pub fn is_archive_pending(&self, digest: &ContentDigest) -> bool {
+        let guard_path = self.pending_path(digest);
+        guard_path.exists()
+    }
+
+    fn pending_path(&self, digest: &ContentDigest) -> PathBuf {
+        self.data_path(digest)
+            .with_added_extension("archive-pending")
+    }
 }
 
 fn is_wasm(path: &std::path::Path) -> std::io::Result<bool> {
