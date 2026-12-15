@@ -188,6 +188,7 @@ pub(crate) async fn read_locked_app(
             quoted_path(lockfile_path)
         )
     })?;
+    locked_app.validate_legal()?;
 
     // Update origin metadata
     let resolved_reference = Reference::try_from(reference).context("invalid reference")?;

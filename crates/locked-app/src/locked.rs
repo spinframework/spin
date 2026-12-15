@@ -167,6 +167,36 @@ impl LockedApp {
         serde_json::to_vec_pretty(&self)
     }
 
+    /// Validates that the [LockedApp] is syntactically
+    /// legal. This does not perform any semantic validation
+    /// e.g. do the assets exist.
+    ///
+    /// In particular, this verifies that IDs are kebab-ids,
+    /// which a lot of other things depend on!
+    pub fn validate_legal(&self) -> anyhow::Result<()> {
+        use spin_serde::KebabId;
+
+        for component in &self.components {
+            if let Err(e) = KebabId::try_from(component.id.clone()) {
+                anyhow::bail!("invalid component id {}: {e}", component.id);
+            }
+        }
+
+        self.check_ids_are_unique()?;
+
+        Ok(())
+    }
+
+    fn check_ids_are_unique(&self) -> anyhow::Result<()> {
+        let mut seen = HashSet::new();
+        for component in &self.components {
+            if !seen.insert(component.id.as_str()) {
+                anyhow::bail!("component id {:?} is used more than once", component.id);
+            }
+        }
+        Ok(())
+    }
+
     /// Deserializes typed metadata for this app.
     ///
     /// Returns `Ok(None)` if there is no metadata for the given `key` and an

@@ -289,7 +289,7 @@ fn validate_lock(app: &LockedApp) -> Result<()> {
             .all(|trigger| trigger.trigger_dependencies.is_empty()),
         "the app has trigger dependencies outside its components, which a prepared app cannot have"
     );
-    check_ids_are_unique(app)?;
+    app.validate_legal()?;
     for component in &app.components {
         let id = &component.id;
         KebabId::try_from(id.clone())
@@ -298,16 +298,6 @@ fn validate_lock(app: &LockedApp) -> Result<()> {
             check_file_path(&file.path).with_context(|| format!("component {id:?}"))?;
         }
         check_files_are_listed_once(component).with_context(|| format!("component {id:?}"))?;
-    }
-    Ok(())
-}
-
-fn check_ids_are_unique(app: &LockedApp) -> Result<()> {
-    let mut seen = HashSet::new();
-    for component in &app.components {
-        if !seen.insert(component.id.as_str()) {
-            bail!("component id {:?} is used more than once", component.id);
-        }
     }
     Ok(())
 }
