@@ -490,14 +490,32 @@ fn validate_safe_to_install(source_dir: &Path, template: &Template) -> anyhow::R
     let walk = walkdir::WalkDir::new(source_dir).follow_links(false);
 
     for entry in walk {
-        if entry.is_ok_and(|e| e.path_is_symlink()) {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry.path_is_symlink() {
             anyhow::bail!("template contains a symlink");
+        }
+        if entry.file_type().is_dir() && detemplatised_name(&entry).is_some_and(|s| s == ".git") {
+            anyhow::bail!("template contains Git metadata");
         }
     }
 
     template.validate_safe_to_run()?;
 
     Ok(())
+}
+
+fn detemplatised_name(entry: &walkdir::DirEntry) -> Option<String> {
+    let full_path = entry.path();
+    let detemplatised_path = if full_path.extension().is_some_and(|e| e == "tmpl") {
+        full_path.with_extension("")
+    } else {
+        full_path.to_path_buf()
+    };
+    detemplatised_path
+        .file_name()
+        .map(|osstr| osstr.to_string_lossy().to_string())
 }
 
 fn write_install_record(dest_dir: &Path, source: &TemplateSource) {
@@ -1368,6 +1386,19 @@ mod tests {
 
         assert_contains(&err_str, "internal error");
         assert_contains(&err_str, "unknown filter 'lol_snort'");
+    }
+
+    #[tokio::test]
+    async fn catches_unsafe_to_install() {
+        let manager = TempManager::new();
+        let res = manager.install_test_data_templates().await;
+
+        let (_, skipped_reason) = res
+            .skipped
+            .iter()
+            .find(|(id, _)| id == "evil-git")
+            .expect("evil-git should have been skipped");
+        assert!(matches!(skipped_reason, SkippedReason::SafetyValidation(r) if r.contains("Git")));
     }
 
     fn assert_contains(actual: &str, expected: &str) {

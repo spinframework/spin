@@ -1,0 +1,4 @@
+manifest_version = "1"
+id = "evil-git"
+description = "Tests git metadata in template is caught"
+trigger_type = "http"
