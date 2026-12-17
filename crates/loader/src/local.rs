@@ -157,7 +157,7 @@ impl LocalLoader {
             components,
         };
 
-        let mut locked = trigger_components::reassign_trigger_deps(locked);
+        let mut locked = trigger_components::reassign_trigger_deps(locked)?;
 
         if !locked.host_requirements.is_empty() {
             locked

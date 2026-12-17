@@ -13,7 +13,7 @@ use spin_locked_app::locked::{
 /// but with different middleware. In this case, we will synthesise a component
 /// for each such trigger, with the same main configuration but with its own
 /// "extra" components.
-pub fn reassign_trigger_deps(mut locked: LockedApp) -> LockedApp {
+pub fn reassign_trigger_deps(mut locked: LockedApp) -> anyhow::Result<LockedApp> {
     let mut id_dispenser = SyntheticIdDispenser::new();
 
     let needs_splitting = needs_splitting(&locked);
@@ -49,9 +49,9 @@ pub fn reassign_trigger_deps(mut locked: LockedApp) -> LockedApp {
     // identified by component ID. So we can move all extra trigger components to
     // the now-unique components, where they can later undergo trigger-specific
     // composition.
-    move_deps_from_triggers_to_components(&mut locked);
+    move_deps_from_triggers_to_components(&mut locked)?;
 
-    locked
+    Ok(locked)
 }
 
 fn needs_splitting(locked: &LockedApp) -> HashMap<String, Vec<LockedTrigger>> {
@@ -67,12 +67,22 @@ fn needs_splitting(locked: &LockedApp) -> HashMap<String, Vec<LockedTrigger>> {
         .collect::<HashMap<_, _>>()
 }
 
-fn move_deps_from_triggers_to_components(locked: &mut LockedApp) {
+fn move_deps_from_triggers_to_components(locked: &mut LockedApp) -> anyhow::Result<()> {
     for trigger in &mut locked.triggers {
-        if has_trigger_deps(trigger)
-            && let Some(component_id) = component_id(trigger)
-            && let Some(component) = get_component_mut(&mut locked.components, &component_id)
-        {
+        if has_trigger_deps(trigger) {
+            let Some(component_id) = component_id(trigger) else {
+                anyhow::bail!(
+                    "Trigger {} is not handled by a component. Only triggers that map to components may have dependencies.",
+                    trigger.id
+                );
+            };
+            let Some(component) = get_component_mut(&mut locked.components, &component_id) else {
+                anyhow::bail!(
+                    "trigger {} is handled by component {component_id}, but that component does not exist, so cannot have dependencies.",
+                    trigger.id
+                );
+            };
+
             component.trigger_dependencies = trigger.trigger_dependencies.clone();
             component.metadata.insert(
                 "resolve-trigger-dependencies-using".into(),
@@ -86,6 +96,8 @@ fn move_deps_from_triggers_to_components(locked: &mut LockedApp) {
             trigger.trigger_dependencies.clear();
         }
     }
+
+    Ok(())
 }
 
 fn get_component_mut<'a>(
@@ -155,5 +167,25 @@ impl SyntheticIdDispenser {
         }
         self.seen.insert(synthetic_id.clone());
         synthetic_id
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn static_http_response_cannot_have_trigger_deps() {
+        let locked = LockedApp::from_json(include_bytes!(
+            "../../tests/lockfiles/static-response-dep.json"
+        ))
+        .unwrap();
+        let err =
+            reassign_trigger_deps(locked).expect_err("reassign_trigger_deps should have failed");
+        assert!(
+            err.to_string()
+                .contains("Trigger four-lights-http-trigger is not handled by a component"),
+            "expected 'not handled by comp' error, got {err}"
+        );
     }
 }
