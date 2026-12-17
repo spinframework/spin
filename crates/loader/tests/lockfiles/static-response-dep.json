@@ -1,0 +1,31 @@
+{
+  "spin_lock_version": 1,
+  "must_understand": [
+    "component_host_requirements"
+  ],
+  "metadata": {
+    "name": "oh-no",
+    "trigger": {
+      "type": "http"
+    },
+    "triggers": {},
+    "version": "6.11.2"
+  },
+  "triggers": [
+    {
+      "id": "four-lights-http-trigger",
+      "trigger_type": "http",
+      "trigger_config": {
+        "static_response": {
+          "body": "four-lights"
+        },
+        "route": "/has-middleware"
+      },
+      "trigger_dependencies": {
+        "middleware": [{ "source": { "content_type": "application/wasm", "content": { "source": "foo.wasm" } } }]
+      }
+    }
+  ],
+  "components": [
+  ]
+}
