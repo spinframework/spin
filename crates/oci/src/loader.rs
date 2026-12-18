@@ -82,7 +82,7 @@ impl OciLoader {
                     .as_str()
                     .try_into()
                     .context("invalid locked app layer digest")?;
-                let wasm_path = cache.wasm_path(&digest);
+                let wasm_path = cache.wasm_file(&digest)?;
                 Ok(ExecutableArtifact::Package(wasm_path))
             }
         }
@@ -188,6 +188,7 @@ pub(crate) async fn read_locked_app(
             quoted_path(lockfile_path)
         )
     })?;
+    locked_app.validate_legal()?;
 
     // Update origin metadata
     let resolved_reference = Reference::try_from(reference).context("invalid reference")?;

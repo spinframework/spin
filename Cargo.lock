@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "conformance"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "conformance-tests",
@@ -8004,7 +8004,7 @@ dependencies = [
 
 [[package]]
 name = "runtime-tests"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -8936,7 +8936,7 @@ dependencies = [
 
 [[package]]
 name = "spin-app"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "serde",
@@ -8949,7 +8949,7 @@ dependencies = [
 
 [[package]]
 name = "spin-build"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "serde",
@@ -8968,7 +8968,7 @@ dependencies = [
 
 [[package]]
 name = "spin-capabilities"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "wac-graph",
@@ -8979,7 +8979,7 @@ dependencies = [
 
 [[package]]
 name = "spin-cli"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9010,7 +9010,6 @@ dependencies = [
  "openssl",
  "path-absolutize",
  "pathdiff",
- "pretty_assertions",
  "rand 0.10.2",
  "redis",
  "regex",
@@ -9068,7 +9067,7 @@ dependencies = [
 
 [[package]]
 name = "spin-common"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -9085,7 +9084,7 @@ dependencies = [
 
 [[package]]
 name = "spin-componentize"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9111,7 +9110,7 @@ dependencies = [
 
 [[package]]
 name = "spin-compose"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9132,7 +9131,7 @@ dependencies = [
 
 [[package]]
 name = "spin-connection-semaphore"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "spin-telemetry",
@@ -9143,7 +9142,7 @@ dependencies = [
 
 [[package]]
 name = "spin-core"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9161,7 +9160,7 @@ dependencies = [
 
 [[package]]
 name = "spin-dependency-wit"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "indexmap 2.14.0",
@@ -9177,7 +9176,7 @@ dependencies = [
 
 [[package]]
 name = "spin-doctor"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9199,7 +9198,7 @@ dependencies = [
 
 [[package]]
 name = "spin-environments"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9239,7 +9238,7 @@ dependencies = [
 
 [[package]]
 name = "spin-expressions"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9252,7 +9251,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-key-value"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "serde",
@@ -9277,7 +9276,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-llm"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9298,7 +9297,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-otel"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "indexmap 2.14.0",
@@ -9317,7 +9316,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-http"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -9356,7 +9355,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-mqtt"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "rumqttc",
@@ -9376,7 +9375,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-mysql"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "futures",
@@ -9401,7 +9400,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-networking"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9436,7 +9435,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-pg"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -9474,7 +9473,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-redis"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "opentelemetry-semantic-conventions",
@@ -9494,7 +9493,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-sqlite"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "async-trait",
  "opentelemetry-semantic-conventions",
@@ -9513,7 +9512,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-variables"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "spin-core",
  "spin-expressions",
@@ -9528,7 +9527,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-wasi"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -9546,7 +9545,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factors"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "serde",
@@ -9559,7 +9558,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factors-derive"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "expander",
  "proc-macro2",
@@ -9569,7 +9568,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factors-executor"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "spin-app",
@@ -9585,7 +9584,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factors-test"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "spin-app",
  "spin-factors",
@@ -9597,7 +9596,7 @@ dependencies = [
 
 [[package]]
 name = "spin-fast-http"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "aes",
  "anyhow",
@@ -9635,7 +9634,7 @@ dependencies = [
 
 [[package]]
 name = "spin-http"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "http 1.5.0",
@@ -9658,7 +9657,7 @@ dependencies = [
 
 [[package]]
 name = "spin-http-routes"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "indexmap 2.14.0",
@@ -9670,7 +9669,7 @@ dependencies = [
 
 [[package]]
 name = "spin-key-value-aws"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-once-cell",
@@ -9685,7 +9684,7 @@ dependencies = [
 
 [[package]]
 name = "spin-key-value-azure"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9701,7 +9700,7 @@ dependencies = [
 
 [[package]]
 name = "spin-key-value-redis"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "redis",
@@ -9714,7 +9713,7 @@ dependencies = [
 
 [[package]]
 name = "spin-key-value-spin"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -9728,7 +9727,7 @@ dependencies = [
 
 [[package]]
 name = "spin-llm-local"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -9748,7 +9747,7 @@ dependencies = [
 
 [[package]]
 name = "spin-llm-remote-http"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "futures",
@@ -9762,7 +9761,7 @@ dependencies = [
 
 [[package]]
 name = "spin-loader"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -9792,7 +9791,7 @@ dependencies = [
 
 [[package]]
 name = "spin-locked-app"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -9805,7 +9804,7 @@ dependencies = [
 
 [[package]]
 name = "spin-manifest"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "glob",
@@ -9826,7 +9825,7 @@ dependencies = [
 
 [[package]]
 name = "spin-oci"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "astral-tokio-tar",
@@ -9865,7 +9864,7 @@ dependencies = [
 
 [[package]]
 name = "spin-outbound-networking-config"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -9880,7 +9879,7 @@ dependencies = [
 
 [[package]]
 name = "spin-plugins"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -9904,11 +9903,11 @@ dependencies = [
 
 [[package]]
 name = "spin-resource-table"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 
 [[package]]
 name = "spin-runtime-config"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "serde",
@@ -9946,7 +9945,7 @@ dependencies = [
 
 [[package]]
 name = "spin-runtime-factors"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "clap",
@@ -9974,7 +9973,7 @@ dependencies = [
 
 [[package]]
 name = "spin-serde"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -9987,7 +9986,7 @@ dependencies = [
 
 [[package]]
 name = "spin-sqlite"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "serde",
  "spin-factor-sqlite",
@@ -9999,7 +9998,7 @@ dependencies = [
 
 [[package]]
 name = "spin-sqlite-inproc"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10013,7 +10012,7 @@ dependencies = [
 
 [[package]]
 name = "spin-sqlite-libsql"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10025,7 +10024,7 @@ dependencies = [
 
 [[package]]
 name = "spin-telemetry"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "http 0.2.12",
@@ -10044,7 +10043,7 @@ dependencies = [
 
 [[package]]
 name = "spin-templates"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -10077,14 +10076,14 @@ dependencies = [
 
 [[package]]
 name = "spin-tls"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "rustls 0.23.46",
 ]
 
 [[package]]
 name = "spin-trigger"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "clap",
@@ -10114,7 +10113,7 @@ dependencies = [
 
 [[package]]
 name = "spin-trigger-http"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "clap",
@@ -10163,7 +10162,7 @@ dependencies = [
 
 [[package]]
 name = "spin-trigger-redis"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "futures",
@@ -10180,7 +10179,7 @@ dependencies = [
 
 [[package]]
 name = "spin-variables-azure"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "azure_core 0.20.0",
  "azure_identity 0.20.0",
@@ -10194,7 +10193,7 @@ dependencies = [
 
 [[package]]
 name = "spin-variables-env"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "dotenvy",
  "serde",
@@ -10207,7 +10206,7 @@ dependencies = [
 
 [[package]]
 name = "spin-variables-static"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "serde",
  "serde_json",
@@ -10220,7 +10219,7 @@ dependencies = [
 
 [[package]]
 name = "spin-variables-vault"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "serde",
  "spin-expressions",
@@ -10231,7 +10230,7 @@ dependencies = [
 
 [[package]]
 name = "spin-wasi-async"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "spin-core",
@@ -10240,7 +10239,7 @@ dependencies = [
 
 [[package]]
 name = "spin-world"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -10566,7 +10565,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "termcolor",
 ]
@@ -11353,7 +11352,7 @@ dependencies = [
 
 [[package]]
 name = "ui-testing"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -11563,9 +11562,9 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "wac-graph"
-version = "0.11.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bf6c75ac6a3c0351b04ee506e6c39b5b01b4204364264b034e23f8df7cc9946"
+checksum = "952fe782837c9034ab680ebabd5fff8a9ebf7b41c3baeae361a125a400860e19"
 dependencies = [
  "anyhow",
  "id-arena",
@@ -11582,9 +11581,9 @@ dependencies = [
 
 [[package]]
 name = "wac-types"
-version = "0.11.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc44aa9e8f525d1f0c9800a4c082c33b4ac0781a84e83465923afdaf4a25755b"
+checksum = "4126af9f3eccb42507ca9a83dd11f8b2e4ce0ee8f5a878259c9f613cee95875c"
 dependencies = [
  "anyhow",
  "id-arena",

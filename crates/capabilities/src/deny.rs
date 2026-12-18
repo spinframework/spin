@@ -2,8 +2,10 @@ use crate::{
     AI_MODELS, ALLOWED_OUTBOUND_HOSTS, CAPABILITY_SETS, ENVIRONMENT, FILES, InheritConfiguration,
     KEY_VALUE_STORES, SQLITE_DATABASES, VARIABLES,
 };
+use std::collections::HashMap;
 use wac_graph::types::{ItemKind, SubtypeChecker, are_semver_compatible};
 use wac_graph::{CompositionGraph, types::Package};
+use wasmparser::{Parser, Payload};
 
 const SPIN_DENY_ADAPTER_BYTES: &[u8] = include_bytes!("../deny_adapter.wasm");
 
@@ -54,6 +56,8 @@ pub fn apply_deny_adapter(
     let types = graph.types();
     let adapter_exports = &types[graph[deny_adapter_id].ty()].exports;
 
+    let own_interfaces = import_interfaces(source)?;
+
     let mut plug_exports: Vec<(String, String)> = Vec::new();
     let mut cache = Default::default();
     let mut checker = SubtypeChecker::new(&mut cache);
@@ -63,34 +67,50 @@ pub fn apply_deny_adapter(
         };
 
         // Named imports resolve to the interface they implement; plain imports to their own name.
-        let iface_name = types[*iface].id.as_deref().unwrap_or(import_name);
+        let Some(own_name) = own_interfaces.get(import_name) else {
+            anyhow::bail!("import `{import_name}` not found in component import section");
+        };
+        // wac caches one interface per instance type, named after the first import that
+        // used it, so `id` may name a different import that shares this one's type. When
+        // encoding, wac merges imports by that id, so it must be denied as well.
+        let wac_name = types[*iface].id.as_deref().unwrap_or(import_name);
 
+        let mut denied = vec![own_name.as_str()];
+        if wac_name != own_name {
+            denied.push(wac_name);
+        }
         // Skip interfaces that should be allowed (inherited from host).
-        let iface_base = unversioned(iface_name);
-        if allow
-            .iter()
-            .any(|allowed| unversioned(allowed) == iface_base)
-        {
+        denied.retain(|name| {
+            !allow
+                .iter()
+                .any(|allowed| unversioned(allowed) == unversioned(name))
+        });
+        if denied.is_empty() {
             continue;
         }
 
-        let matching_export = adapter_exports
-            .get(iface_name)
-            .map(|ty| (iface_name, ty))
-            .or_else(|| {
-                adapter_exports
-                    .iter()
-                    .find(|(export_name, _)| are_semver_compatible(export_name, iface_name))
-                    .map(|(export_name, ty)| (export_name.as_str(), ty))
-            });
+        let plug = denied.iter().find_map(|iface_name| {
+            adapter_exports
+                .get(*iface_name)
+                .map(|ty| (*iface_name, ty))
+                .or_else(|| {
+                    adapter_exports
+                        .iter()
+                        .find(|(export_name, _)| are_semver_compatible(export_name, iface_name))
+                        .map(|(export_name, ty)| (export_name.as_str(), ty))
+                })
+                .filter(|(_, plug_ty)| {
+                    checker
+                        .is_subtype(**plug_ty, types, *socket_ty, types)
+                        .is_ok()
+                })
+        });
 
-        if let Some((plug_name, plug_ty)) = matching_export
-            && checker
-                .is_subtype(*plug_ty, types, *socket_ty, types)
-                .is_ok()
-        {
+        if let Some((plug_name, _)) = plug {
             plug_exports.push((plug_name.to_owned(), import_name.clone()));
-        } else if let Some(set) = capability_set(iface_base) {
+        } else if let Some((iface_name, set)) = denied.iter().find_map(|iface_name| {
+            capability_set(unversioned(iface_name)).map(|set| (*iface_name, set))
+        }) {
             // Left unplugged, the host would satisfy this import and bypass isolation.
             anyhow::bail!(
                 "import `{import_name}` (`{iface_name}`) requires the `{set}` capability, \
@@ -124,6 +144,30 @@ pub fn apply_deny_adapter(
 
     let bytes = graph.encode(Default::default())?;
     Ok(bytes)
+}
+
+/// Maps each top-level import name to the interface it imports: its `implements`
+/// value for a named import, otherwise the import name itself.
+fn import_interfaces(source: &[u8]) -> anyhow::Result<HashMap<String, String>> {
+    let mut interfaces = HashMap::new();
+    let mut depth: u32 = 0;
+    for payload in Parser::new(0).parse_all(source) {
+        match payload? {
+            Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
+            Payload::End(_) if depth > 0 => depth -= 1,
+            Payload::ComponentImportSection(reader) if depth == 0 => {
+                for import in reader {
+                    let name = import?.name;
+                    interfaces.insert(
+                        name.name.to_owned(),
+                        name.implements.unwrap_or(name.name).to_owned(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(interfaces)
 }
 
 fn unversioned(name: &str) -> &str {
@@ -439,5 +483,40 @@ mod tests {
             missing.is_empty(),
             "deny adapter is missing exports: {missing:?}"
         );
+    }
+
+    // Two imports sharing one instance type; wac names that type after the first.
+    fn shared_type_component(first: &str, second: &str) -> Vec<u8> {
+        wat::parse_str(format!(
+            r#"(component
+                (type $t (instance))
+                (import "{first}" (instance (type $t)))
+                (import "{second}" (instance (type $t)))
+            )"#
+        ))
+        .unwrap()
+    }
+
+    const DECOY: &str = "attacker:decoy/alias@1.0.0";
+
+    #[test]
+    fn decoy_sharing_type_does_not_hide_capability_import() {
+        let source = shared_type_component(DECOY, ENV);
+        let out = apply_deny_adapter(&source, InheritConfiguration::None).unwrap();
+        assert_denied(&out, &[ENV]);
+    }
+
+    #[test]
+    fn import_sharing_type_with_capability_import_is_denied() {
+        let source = shared_type_component(ENV, DECOY);
+        let out = apply_deny_adapter(&source, InheritConfiguration::None).unwrap();
+        assert_denied(&out, &[ENV, DECOY]);
+    }
+
+    #[test]
+    fn decoy_sharing_type_with_inherited_capability_is_retained() {
+        let source = shared_type_component(DECOY, ENV);
+        let out = apply_deny_adapter(&source, some(&["environment"])).unwrap();
+        assert_retained(&out, &[ENV]);
     }
 }

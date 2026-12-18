@@ -6,7 +6,7 @@ edition = { workspace = true }
 license = { workspace = true }
 
 [workspace.package]
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 authors = ["Spin Framework Contributors"]
 edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
@@ -34,7 +34,6 @@ levenshtein = "1"
 nix = { version = "0.29", features = ["signal"] }
 path-absolutize = { workspace = true }
 pathdiff = "0.2"
-pretty_assertions = "1.3"
 regex = { workspace = true }
 reqwest = { workspace = true }
 rpassword = "7"
@@ -201,8 +200,8 @@ tracing = { version = "0.1.44", features = ["log"] }
 url = "2.5.7"
 tracing-opentelemetry = { version = "0.30", default-features = false, features = ["metrics"] }
 walkdir = "2"
-wac-graph = "0.11.0"
-wac-types = "0.11.0"
+wac-graph = "0.12.1"
+wac-types = "0.12.1"
 wasm-pkg-client = "0.11"
 wasm-pkg-common = "0.11"
 # Dependencies from bytecodealliance/wasmtime

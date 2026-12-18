@@ -192,7 +192,28 @@ impl InProcConnection {
             );
         }
 
+        // fts3_tokenizer() reads and installs raw native pointers when given bound
+        // parameters, which guests control. It must be removed from the connection
+        // rather than denied by the authorizer, because some contexts (e.g. CHECK
+        // constraints on TEMP tables) are compiled without consulting the authorizer.
+        for n_arg in [1, 2] {
+            connection
+                .remove_function("fts3_tokenizer", n_arg)
+                .map_err(|e| sqlite::Error::Io(e.to_string()))?;
+        }
+
+        // Defensive mode makes virtual table shadow tables (e.g. FTS5's `_data`)
+        // read-only to ordinary SQL. SQLite trusts their contents, so guest writes to
+        // them can corrupt host memory.
+        connection
+            .set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .map_err(|e| sqlite::Error::Io(e.to_string()))?;
+
         let allow_attach_file = self.allow_attach_file;
+        // SAFETY: the authorizer is owned by this connection and only invoked by
+        // SQLite while preparing statements on it, so the handle is valid whenever
+        // the closure runs.
+        let db = DbHandle(unsafe { connection.handle() });
         connection
             .authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
                 use rusqlite::hooks::{AuthAction, Authorization};
@@ -215,13 +236,48 @@ impl InProcConnection {
                     AuthAction::Pragma {
                         pragma_name,
                         pragma_value: Some(_),
-                    } if pragma_name.eq_ignore_ascii_case("hard_heap_limit") => Authorization::Deny,
+                    } if is_unsafe_pragma(pragma_name) => Authorization::Deny,
+                    // Defensive mode lets SQL compiled while another statement is
+                    // running (i.e. a virtual table's own SQL) write to shadow tables.
+                    // Deny writes from guest triggers compiled in that context, so a
+                    // trigger on a table a virtual table writes to can't bypass it.
+                    AuthAction::Insert { .. }
+                    | AuthAction::Update { .. }
+                    | AuthAction::Delete { .. }
+                        if ctx.accessor.is_some() && db.any_statement_running() =>
+                    {
+                        Authorization::Deny
+                    }
                     _ => Authorization::Allow,
                 }
             }))
             .map_err(|e| sqlite::Error::Io(e.to_string()))?;
 
         Ok(Arc::new(Mutex::new(connection)))
+    }
+}
+
+/// A raw connection handle that can be captured by the (`Send`) authorizer.
+struct DbHandle(*mut rusqlite::ffi::sqlite3);
+
+// SAFETY: the handle is only used from the authorizer, which SQLite invokes on
+// whichever thread is currently using the (mutex-guarded) connection.
+unsafe impl Send for DbHandle {}
+
+impl DbHandle {
+    /// Returns true if any statement on the connection is mid-execution.
+    fn any_statement_running(&self) -> bool {
+        // SAFETY: see `DbHandle`; these only read the connection's statement list.
+        unsafe {
+            let mut stmt = rusqlite::ffi::sqlite3_next_stmt(self.0, std::ptr::null_mut());
+            while !stmt.is_null() {
+                if rusqlite::ffi::sqlite3_stmt_busy(stmt) != 0 {
+                    return true;
+                }
+                stmt = rusqlite::ffi::sqlite3_next_stmt(self.0, stmt);
+            }
+        }
+        false
     }
 }
 
@@ -548,6 +604,19 @@ impl From<SqliteErrorConv> for sqlite::Error {
     }
 }
 
+const UNSAFE_PRAGMAS: &[&str] = &[
+    "data_store_directory",
+    "hard_heap_limit",
+    "soft_heap_limit",
+    "temp_store_directory",
+];
+
+fn is_unsafe_pragma(pragma_name: &str) -> bool {
+    UNSAFE_PRAGMAS
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(pragma_name))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -637,6 +706,150 @@ mod test {
             .expect("query should have succeeded");
         let err = discard_rows(res).await;
         assert!(err.is_ok());
+    }
+
+    fn assert_function_missing(err: &rusqlite::Error) {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no such function") || msg.contains("unknown function"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn fts3_tokenizer_is_unavailable() {
+        let conn = InProcConnection::new(InProcDatabaseLocation::InMemory, false).unwrap();
+        let conn = conn.db_connection().unwrap();
+        let conn = conn.lock().unwrap();
+
+        // Leak attempt: one-arg form with a bound parameter returns a module pointer.
+        let err = conn
+            .query_row("SELECT fts3_tokenizer(?)", ["simple"], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .unwrap_err();
+        assert_function_missing(&err);
+
+        // Install attempt: two-arg form with bound parameters registers a pointer.
+        let err = conn
+            .execute(
+                "SELECT fts3_tokenizer(?, ?)",
+                rusqlite::params!["fake", vec![0u8; 8]],
+            )
+            .unwrap_err();
+        assert_function_missing(&err);
+
+        // Authorizer-bypass route: CHECK constraint added to a TEMP table.
+        let err = conn
+            .execute_batch(
+                "CREATE TEMP TABLE t(a);
+                 ALTER TABLE t ADD COLUMN b CHECK (fts3_tokenizer('simple') IS NOT NULL);
+                 INSERT INTO t(a) VALUES (1);",
+            )
+            .unwrap_err();
+        assert_function_missing(&err);
+
+        // FTS itself still works with built-in tokenizers.
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE docs USING fts4(body, tokenize=porter);
+             INSERT INTO docs(body) VALUES ('hello world');",
+        )
+        .unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM docs WHERE docs MATCH 'hello'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    fn fts5_data(conn: &rusqlite::Connection) -> Vec<(i64, Vec<u8>)> {
+        conn.prepare("SELECT id, block FROM f_data ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn shadow_tables_are_read_only() {
+        let conn = InProcConnection::new(InProcDatabaseLocation::InMemory, false).unwrap();
+        let conn = conn.db_connection().unwrap();
+        let conn = conn.lock().unwrap();
+
+        // Set up a trigger fired by a virtual table's own SQL: pre-create FTS4's
+        // `_stat` table with a trigger before the FTS4 table adopts it, so FTS4's
+        // internal `REPLACE INTO s_stat` fires it. The trigger targets FTS5's
+        // `f_data` before `f` exists, so SQLite can't reject it at creation time.
+        conn.execute_batch(
+            "CREATE TABLE s_stat(id INTEGER PRIMARY KEY, value BLOB);
+             CREATE TRIGGER t AFTER INSERT ON s_stat BEGIN
+                 UPDATE f_data SET block = x'00';
+             END;
+             CREATE VIRTUAL TABLE s USING fts4(x);
+             CREATE VIRTUAL TABLE f USING fts5(x);
+             INSERT INTO f(x) VALUES ('hello world');",
+        )
+        .unwrap();
+        let before = fts5_data(&conn);
+
+        // Direct writes to shadow tables are rejected.
+        let err = conn
+            .execute("UPDATE f_data SET block = x'00'", [])
+            .unwrap_err();
+        assert!(err.to_string().contains("may not be modified"), "{err}");
+        assert_eq!(before, fts5_data(&conn));
+
+        // So are writes from the trigger.
+        let err = conn
+            .execute("INSERT INTO s(x) VALUES ('boom')", [])
+            .unwrap_err();
+        assert!(err.to_string().contains("authorization denied"), "{err}");
+        assert_eq!(before, fts5_data(&conn));
+
+        // FTS still works.
+        conn.execute("INSERT INTO f(x) VALUES ('more')", [])
+            .unwrap();
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM f WHERE f MATCH 'hello'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn ordinary_triggers_still_work() {
+        let conn = InProcConnection::new(InProcDatabaseLocation::InMemory, false).unwrap();
+        let conn = conn.db_connection().unwrap();
+        let conn = conn.lock().unwrap();
+
+        conn.execute_batch(
+            "CREATE TABLE notes(body TEXT);
+             CREATE TABLE audit(n INTEGER);
+             CREATE VIRTUAL TABLE idx4 USING fts4(body);
+             CREATE VIRTUAL TABLE idx5 USING fts5(body);
+             CREATE TRIGGER tn AFTER INSERT ON notes BEGIN
+                 INSERT INTO audit(n) VALUES (1);
+                 INSERT INTO idx4(body) VALUES (new.body);
+                 INSERT INTO idx5(body) VALUES (new.body);
+             END;
+             INSERT INTO notes(body) VALUES ('hello world');",
+        )
+        .unwrap();
+        let counts: (i64, i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM audit),
+                        (SELECT count(*) FROM idx4 WHERE idx4 MATCH 'hello'),
+                        (SELECT count(*) FROM idx5 WHERE idx5 MATCH 'hello')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 1, 1));
     }
 
     #[test]

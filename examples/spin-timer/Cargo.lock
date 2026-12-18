@@ -124,6 +124,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcstr"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1140,9 +1146,9 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "combine"
-version = "4.6.7"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
+checksum = "4356eba6976435498d05a311ee9fc486da3bc81c200d3f0d7dd9703b41913f92"
 dependencies = [
  "bytes",
  "futures-core",
@@ -1245,27 +1251,27 @@ dependencies = [
 
 [[package]]
 name = "cranelift-assembler-x64"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "222b23ccf36fe36ee1b99adff2510bd3762cb47e7332542dd4e1cb9c3c84cbbb"
+checksum = "1e3f0670397b48cb1ac491069afd5229a7bac64eb6102c285f1185d56a2d1982"
 dependencies = [
  "cranelift-assembler-x64-meta",
 ]
 
 [[package]]
 name = "cranelift-assembler-x64-meta"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "952c71136beac218e5080b31797dcf74a0aa36a12d32eba4583606ed4825dfe5"
+checksum = "fb3c47010315916ed3cb3ad200a2f6762e653c9efb295e756732890ee5c3a772"
 dependencies = [
  "cranelift-srcgen",
 ]
 
 [[package]]
 name = "cranelift-bforest"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86ad6c0ef2b5f29d768c64107114579e53cbff031f73e7980460dd7b76be6cb3"
+checksum = "31966de669d154078a789193b7be55db68e767f302119aa6d5f6c9eb307351ea"
 dependencies = [
  "cranelift-entity",
  "wasmtime-internal-core",
@@ -1273,9 +1279,9 @@ dependencies = [
 
 [[package]]
 name = "cranelift-bitset"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f087c2d93f5f0a084213d61c1b3ba66530cbfc25a44dc9e9c058d6b542b110f"
+checksum = "f7fb2cb0d1e8551fa2cc98dd1b4c34c33f0a9c62170fcf2321a81d4b3ce1122f"
 dependencies = [
  "serde",
  "serde_derive",
@@ -1284,9 +1290,9 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c21e04ef21284a7e1ee65bc8440e78bc63a1b500964978902ab3b0b05969ae3"
+checksum = "380a92c92c3532dccdc76d6aaede0d1e44bfd7e564b57ba7c594769138d4a7cd"
 dependencies = [
  "bumpalo",
  "cranelift-assembler-x64",
@@ -1315,9 +1321,9 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-meta"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73b3d4b111ce054571a6985bbff37c55aab40a04b968da00b3807675cec8c095"
+checksum = "2f516745d087302bc038d41ee3e6a440270ec499b99aff997de08c980077c3be"
 dependencies = [
  "cranelift-assembler-x64-meta",
  "cranelift-codegen-shared",
@@ -1328,24 +1334,24 @@ dependencies = [
 
 [[package]]
 name = "cranelift-codegen-shared"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e1aaed1dcf216d6eb0916982edd34403d21d5df9f360528e7a2b85203d760a7"
+checksum = "3cc33acbe213c870f12a8533f063e00bce075155492506f342ac0105603acbee"
 
 [[package]]
 name = "cranelift-control"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff1d071a686ae206a65ecc9a498d16d6926ecb6120f434c618de8cdccd255ae7"
+checksum = "c1c425eefbef5e5c94464f827cbe44db138f372b25d8613df829002226a1f540"
 dependencies = [
  "arbitrary",
 ]
 
 [[package]]
 name = "cranelift-entity"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a51ab5d8ff3bbc6b7df0a3d3c6740e9af488fb5d38654ce1595f598d3da21456"
+checksum = "3329ddee61c0af3e8c040b68e336a85d1c48eafb05461318359823366a231a9c"
 dependencies = [
  "cranelift-bitset",
  "serde",
@@ -1355,9 +1361,9 @@ dependencies = [
 
 [[package]]
 name = "cranelift-frontend"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39e025bb120162a1b60d010bbc3237ac1b99b466702b5ae42a974e91afcb9725"
+checksum = "2b5c35b9f2ca742b49837ff9eaaccbd0889ce98bdfdc94655e09308040bd2378"
 dependencies = [
  "cranelift-codegen",
  "hashbrown 0.17.1",
@@ -1368,15 +1374,15 @@ dependencies = [
 
 [[package]]
 name = "cranelift-isle"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bbcbc8f5ef440b5583ed19889b071cbac376b2b8f311d30fc95880876909df3"
+checksum = "def117e190cbbfcdc21b6f6bf16a9e72e1c4161d3e24bf0325162e005342e6ef"
 
 [[package]]
 name = "cranelift-native"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "535c9b6e5695d2afc1e14c69003d67890b743f695ef23c14124d21b8b67603a7"
+checksum = "3f141d6357c868a4baa8764a7965a614f044818d6a36d5aeea2b9df572bce4d9"
 dependencies = [
  "cranelift-codegen",
  "libc",
@@ -1386,9 +1392,9 @@ dependencies = [
 
 [[package]]
 name = "cranelift-srcgen"
-version = "0.138.0"
+version = "0.138.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1f395483422e6a1961f5e07cc8e200391f3766a5b33b240303c65b301df857c"
+checksum = "edc821d1689091a9277e0638a6463d8a013cb1f5cae5d5e68b8582feef7b2e3a"
 
 [[package]]
 name = "crc32fast"
@@ -2784,12 +2790,13 @@ dependencies = [
 
 [[package]]
 name = "js-sys"
-version = "0.3.102"
+version = "0.3.99"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03d04c30968dffe80775bd4d7fb676131cd04a1fb46d2686dbffbaec2d9dfd31"
+checksum = "142bc4740e452c1e57ade0cbc129f139c9093e354346f0872ef985f4f5cf5f11"
 dependencies = [
  "cfg-if",
  "futures-util",
+ "once_cell",
  "wasm-bindgen",
 ]
 
@@ -3082,7 +3089,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "lazy_static",
- "num-bigint",
+ "num-bigint 0.4.8",
  "num-traits",
  "rand 0.8.7",
  "regex",
@@ -3140,6 +3147,16 @@ name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
 dependencies = [
  "num-integer",
  "num-traits",
@@ -3787,9 +3804,9 @@ dependencies = [
 
 [[package]]
 name = "pulley-interpreter"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88041152fc3b051ca485e63b8d6af0b011a245db84b2825a37535eff8522ca71"
+checksum = "8345a00a393704a3195710f11800eb86a35ddee962cc2051eb20a0bb40da594d"
 dependencies = [
  "cranelift-bitset",
  "log",
@@ -3799,9 +3816,9 @@ dependencies = [
 
 [[package]]
 name = "pulley-macros"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "604be86dfb7018c1c487e683e495f07bc7a4eeb3e1d35bba27d294a4c74464b7"
+checksum = "7856bc0bfba6621c0419f482e87be915201b8d14cedd5d5ec8c793c266c43251"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4039,11 +4056,13 @@ dependencies = [
 
 [[package]]
 name = "redis"
-version = "0.32.7"
+version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "014cc767fefab6a3e798ca45112bccad9c6e0e218fbd49720042716c73cfef44"
+checksum = "c85db9332bbc47e826283f0a6058d747c478ed2278976279cefd22154d541b98"
 dependencies = [
  "arc-swap",
+ "arcstr",
+ "async-lock",
  "backon",
  "bytes",
  "cfg-if",
@@ -4052,7 +4071,7 @@ dependencies = [
  "futures-util",
  "itoa",
  "native-tls",
- "num-bigint",
+ "num-bigint 0.5.1",
  "percent-encoding",
  "pin-project-lite",
  "ryu",
@@ -4062,6 +4081,7 @@ dependencies = [
  "tokio-native-tls",
  "tokio-util",
  "url",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -4924,7 +4944,7 @@ dependencies = [
 
 [[package]]
 name = "spin-app"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "serde",
@@ -4934,7 +4954,7 @@ dependencies = [
 
 [[package]]
 name = "spin-capabilities"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "wac-graph",
@@ -4944,13 +4964,14 @@ dependencies = [
 
 [[package]]
 name = "spin-common"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "bytes",
  "clap",
  "dirs",
  "futures",
+ "regex",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
@@ -4960,7 +4981,7 @@ dependencies = [
 
 [[package]]
 name = "spin-componentize"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "tracing",
@@ -4973,7 +4994,7 @@ dependencies = [
 
 [[package]]
 name = "spin-compose"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4992,7 +5013,7 @@ dependencies = [
 
 [[package]]
 name = "spin-connection-semaphore"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "spin-telemetry",
@@ -5002,7 +5023,7 @@ dependencies = [
 
 [[package]]
 name = "spin-core"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5012,7 +5033,7 @@ dependencies = [
 
 [[package]]
 name = "spin-expressions"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5023,7 +5044,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-key-value"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "serde",
@@ -5044,7 +5065,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-llm"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5063,7 +5084,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-otel"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "indexmap 2.14.0",
@@ -5081,7 +5102,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-http"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5116,7 +5137,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-mqtt"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "rumqttc",
@@ -5129,11 +5150,12 @@ dependencies = [
  "spin-world",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
 name = "spin-factor-outbound-mysql"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "futures",
@@ -5155,7 +5177,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-networking"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -5182,7 +5204,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-pg"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5217,7 +5239,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-outbound-redis"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "opentelemetry-semantic-conventions",
@@ -5235,7 +5257,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-sqlite"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "async-trait",
  "opentelemetry-semantic-conventions",
@@ -5253,7 +5275,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-variables"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "spin-core",
  "spin-expressions",
@@ -5266,7 +5288,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factor-wasi"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5283,7 +5305,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factors"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "serde",
@@ -5296,7 +5318,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factors-derive"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5305,7 +5327,7 @@ dependencies = [
 
 [[package]]
 name = "spin-factors-executor"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "spin-app",
@@ -5318,7 +5340,7 @@ dependencies = [
 
 [[package]]
 name = "spin-key-value-aws"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-once-cell",
@@ -5333,7 +5355,7 @@ dependencies = [
 
 [[package]]
 name = "spin-key-value-azure"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5349,7 +5371,7 @@ dependencies = [
 
 [[package]]
 name = "spin-key-value-redis"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "redis",
@@ -5362,7 +5384,7 @@ dependencies = [
 
 [[package]]
 name = "spin-key-value-spin"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -5376,7 +5398,7 @@ dependencies = [
 
 [[package]]
 name = "spin-llm-remote-http"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "futures",
@@ -5390,7 +5412,7 @@ dependencies = [
 
 [[package]]
 name = "spin-locked-app"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5403,7 +5425,7 @@ dependencies = [
 
 [[package]]
 name = "spin-manifest"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "indexmap 2.14.0",
@@ -5421,7 +5443,7 @@ dependencies = [
 
 [[package]]
 name = "spin-outbound-networking-config"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -5436,11 +5458,11 @@ dependencies = [
 
 [[package]]
 name = "spin-resource-table"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 
 [[package]]
 name = "spin-runtime-config"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "serde",
@@ -5474,7 +5496,7 @@ dependencies = [
 
 [[package]]
 name = "spin-runtime-factors"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5502,7 +5524,7 @@ dependencies = [
 
 [[package]]
 name = "spin-serde"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5514,7 +5536,7 @@ dependencies = [
 
 [[package]]
 name = "spin-sqlite"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "serde",
  "spin-factor-sqlite",
@@ -5526,7 +5548,7 @@ dependencies = [
 
 [[package]]
 name = "spin-sqlite-inproc"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5540,7 +5562,7 @@ dependencies = [
 
 [[package]]
 name = "spin-sqlite-libsql"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5552,7 +5574,7 @@ dependencies = [
 
 [[package]]
 name = "spin-telemetry"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "http 0.2.12",
@@ -5571,14 +5593,14 @@ dependencies = [
 
 [[package]]
 name = "spin-tls"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "rustls 0.23.46",
 ]
 
 [[package]]
 name = "spin-trigger"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5607,7 +5629,7 @@ dependencies = [
 
 [[package]]
 name = "spin-variables-azure"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "azure_core 0.20.0",
  "azure_identity 0.20.0",
@@ -5621,7 +5643,7 @@ dependencies = [
 
 [[package]]
 name = "spin-variables-env"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "dotenvy",
  "serde",
@@ -5634,7 +5656,7 @@ dependencies = [
 
 [[package]]
 name = "spin-variables-static"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5646,7 +5668,7 @@ dependencies = [
 
 [[package]]
 name = "spin-variables-vault"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "serde",
  "spin-expressions",
@@ -5657,7 +5679,7 @@ dependencies = [
 
 [[package]]
 name = "spin-wasi-async"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "spin-core",
@@ -5666,7 +5688,7 @@ dependencies = [
 
 [[package]]
 name = "spin-world"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5861,7 +5883,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "4.4.0-pre0"
+version = "4.5.0-pre0"
 dependencies = [
  "termcolor",
 ]
@@ -6573,9 +6595,9 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "wac-graph"
-version = "0.11.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0bf6c75ac6a3c0351b04ee506e6c39b5b01b4204364264b034e23f8df7cc9946"
+checksum = "952fe782837c9034ab680ebabd5fff8a9ebf7b41c3baeae361a125a400860e19"
 dependencies = [
  "anyhow",
  "id-arena",
@@ -6592,9 +6614,9 @@ dependencies = [
 
 [[package]]
 name = "wac-types"
-version = "0.11.0"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc44aa9e8f525d1f0c9800a4c082c33b4ac0781a84e83465923afdaf4a25755b"
+checksum = "4126af9f3eccb42507ca9a83dd11f8b2e4ce0ee8f5a878259c9f613cee95875c"
 dependencies = [
  "anyhow",
  "id-arena",
@@ -6643,18 +6665,18 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "wasi"
-version = "0.14.7+wasi-0.2.4"
+version = "0.13.1+wasi-0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "883478de20367e224c0090af9cf5f9fa85bed63a95c1abf3afc5c083ebc06e8c"
+checksum = "2f43d1c36145feb89a3e61aa0ba3e582d976a8ab77f1474aa0adb80800fe0cf8"
 dependencies = [
- "wasip2",
+ "wit-bindgen-rt",
 ]
 
 [[package]]
 name = "wasip2"
-version = "1.0.4+wasi-0.2.12"
+version = "1.0.3+wasi-0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
+checksum = "20064672db26d7cdc89c7798c48a0fdfac8213434a1186e5ef29fd560ae223d6"
 dependencies = [
  "wit-bindgen",
 ]
@@ -6665,14 +6687,14 @@ version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fe902b4a6b8028a753d5424909b764ccf79b7a209eac9bf97e59cda9f71a42"
 dependencies = [
- "wasi 0.14.7+wasi-0.2.4",
+ "wasi 0.13.1+wasi-0.2.0",
 ]
 
 [[package]]
 name = "wasm-bindgen"
-version = "0.2.125"
+version = "0.2.122"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ddb3f79143bced6de84270411622a2699cee572fc0875aeaf1e7867cf9fca1a"
+checksum = "3ed04576f974d2b2fba0f38c51dbc5518011e38c36bf1143164be765528fd409"
 dependencies = [
  "cfg-if",
  "once_cell",
@@ -6684,21 +6706,19 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-futures"
-version = "0.4.45"
+version = "0.4.72"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc7ec4f8827a71586374db3e87abdb5a2bb3a15afed140221307c3ec06b1f63b"
+checksum = "9473dbd2991ae90b6291c3c32c30c6187ac49aa32f9905d1cce280ec1e110b0f"
 dependencies = [
- "cfg-if",
  "js-sys",
  "wasm-bindgen",
- "web-sys",
 ]
 
 [[package]]
 name = "wasm-bindgen-macro"
-version = "0.2.125"
+version = "0.2.122"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e21a184b13fb19e157296e2c46056aec9092264fab83e4ba59e68c61b323c3d"
+checksum = "916151b09da36bd82f6615cbf3a419e2f0ba23a03c6160e8e92eb6bd4aa1dec6"
 dependencies = [
  "quote",
  "wasm-bindgen-macro-support",
@@ -6706,9 +6726,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-macro-support"
-version = "0.2.125"
+version = "0.2.122"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fecefd9c35bd935a20fc3fc344b5f29138961e4f47fb03297d88f2587afb5ebd"
+checksum = "299047362ccbfce148b67ab7e73349f77748e00c8296f9542adfad2ad82c5c5e"
 dependencies = [
  "bumpalo",
  "proc-macro2",
@@ -6719,9 +6739,9 @@ dependencies = [
 
 [[package]]
 name = "wasm-bindgen-shared"
-version = "0.2.125"
+version = "0.2.122"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23939e44bb9a5d7576fa2b563dc2e136628f1224e88a8deed09e04858b77871f"
+checksum = "9a929b2c61f11ba3e9bc35b50c1f25cb38e0e892c0c231ae2b8cf78d5dad4437"
 dependencies = [
  "unicode-ident",
 ]
@@ -6869,9 +6889,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d821735a5b127d45a1777bd8eeb8a97d5f66ea1e2c93b8d71f9037f6fd910ef2"
+checksum = "4fe4d7f7bae504c067d5eaf3c990f706f416d9aba0c86fbd17f69aa1625514c9"
 dependencies = [
  "addr2line",
  "async-trait",
@@ -6922,9 +6942,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-environ"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6c1bfdccfa80c735f83559a2dcad18b8510b2b49322151af5830f3ebcd3365e7"
+checksum = "e121151e0fd47b956f9b6bc7959a0a48e10e4947ef133515073a7c3a952845f8"
 dependencies = [
  "anyhow",
  "cpp_demangle",
@@ -6952,9 +6972,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-cache"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9054eda7bf9f4db325851eacc2bf2b73afd14e5cb0fdf95910492ea0df384996"
+checksum = "6c24f0dc7319a8b3b771b6586257deb9cba8e17d92412154ecf0062ceb51bfcb"
 dependencies = [
  "base64 0.22.1",
  "directories",
@@ -6972,9 +6992,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-component-macro"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46991631dcc41f74783fc8cf3fa1d6f5684a676fdc67ab5710731e48d4a4e183"
+checksum = "ef79e1caafa01f06dc80d2c2125b80ee0a80ce4e429c2a5060d9c7efa0929c59"
 dependencies = [
  "anyhow",
  "proc-macro2",
@@ -6987,15 +7007,15 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-component-util"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df5c080e39583056af5ed1a31d3909f35abc4d9b39b99dd90d944aae5e881844"
+checksum = "56db007f81976ef523c554928318e1ec5cb1e65247f9c964a9f223cab063d99e"
 
 [[package]]
 name = "wasmtime-internal-core"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd7abb27d389eee2f4e477c25d40a47bb837a08571bf0262c07aebe634e28774"
+checksum = "07cb09d8608a4343c2f039f4ed8ef734c08733887e5e50a19711668c324a1efd"
 dependencies = [
  "anyhow",
  "hashbrown 0.17.1",
@@ -7005,9 +7025,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-cranelift"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54a3749d4a805123e309490126076aaa569cb4d1a14b8c5427c12581872b5dd9"
+checksum = "158d190d15edb4baec25ea293c79b905b389c2354fccc6a59ae31974a30f024c"
 dependencies = [
  "cranelift-codegen",
  "cranelift-control",
@@ -7031,9 +7051,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-fiber"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a8568765ad037ed2f932f973d07bcf2f8a9dfa4d3e8551f1b3316b89e2e234a"
+checksum = "a9ac783ac0c8a20cf1bf1a33599345ed62dc8e7bddfa2929cedb68aa0722ec2f"
 dependencies = [
  "cc",
  "libc",
@@ -7045,9 +7065,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-debug"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57b1160c1cf0a385348edc2aebaf68c12eedde551b3733d66c1d6ff92c4364e2"
+checksum = "2153e59eefff0626431d2c8eea389db01b3e10fcaeaf17a1c034772213902d73"
 dependencies = [
  "cc",
  "object",
@@ -7057,9 +7077,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-jit-icache-coherence"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "99bd6ba74430c9557a7ef8639f9b974cbdd52f8c1d07f2a61dc1b882e2d3b5be"
+checksum = "25b5537454e038b22b38404f9efacb376fa65957064e5b39dff6b044ed46e007"
 dependencies = [
  "libc",
  "wasmtime-internal-core",
@@ -7068,9 +7088,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-unwinder"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0896123c430d063ba957dbe4c937740d3368c4877ecb208990d8f214cf1c4a9"
+checksum = "2f4f72e4d5be23320ee4dd70c8020e6ce861a0fb2851e91be91cbc842debddf8"
 dependencies = [
  "cranelift-codegen",
  "log",
@@ -7080,9 +7100,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-versioned-export-macros"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "983bf354b2639caef97cce4cacd445298b3c5c1e1021c8dbc1a162d9085c04de"
+checksum = "1af2217d501904ce9f9e1771bde6633ddb3c717d5dbef57c994f96acadb7a030"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7091,9 +7111,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-internal-wit-bindgen"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c48fd824219316d39b0fa67a21329ad8f8940bf851fd726641a0a7bf1fbb9b35"
+checksum = "b9d9a611c2a63d553eee62a0555114ab221c54ae30d08d50b92f2ac2e449baa7"
 dependencies = [
  "anyhow",
  "bitflags",
@@ -7105,9 +7125,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-wasi"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "978237681ef304c8c0b2de96dee2c3afe7cfdf44a84add8a6e8a890588bb0a39"
+checksum = "a5099e3b95d50c5c7998da4ca0c9c25402dd865e45386690a9a40add3f575011"
 dependencies = [
  "async-trait",
  "bitflags",
@@ -7129,9 +7149,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-wasi-http"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58336050f9709a589122f1f63428dd11bced3e8fbebba8367d3370fff0f06e9c"
+checksum = "b954664125b88aa1f5f118ad785c22311d17377e1377a50ec628f8bff68bdf2c"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7155,9 +7175,9 @@ dependencies = [
 
 [[package]]
 name = "wasmtime-wasi-io"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10112231bebe4ed75c2f9c6a999b49f1622b62f0e491c3531852172d0f797472"
+checksum = "ad8ac873113e37bf22bbd58523ea82d45591eeb4f71e06809534d3950345718c"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7199,9 +7219,9 @@ dependencies = [
 
 [[package]]
 name = "web-sys"
-version = "0.3.102"
+version = "0.3.99"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6430a72df5eb332242960fe84b3002a241163998241eb596d4f739b9757061d"
+checksum = "6d621441cfc37b84979402712047321980c178f299193a3589d05b99e8763436"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
@@ -7259,9 +7279,9 @@ dependencies = [
 
 [[package]]
 name = "wiggle"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8299bbffffab99f85d90d854d87a8c97fecaa8d123500d97316be9595fb7e21"
+checksum = "36dcc8cb077bd8991eb26d0190cb63cc7fd7d033d1abb9c0b3f4eb5fd03f6ef9"
 dependencies = [
  "bitflags",
  "thiserror 2.0.20",
@@ -7273,9 +7293,9 @@ dependencies = [
 
 [[package]]
 name = "wiggle-generate"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22f212731ef3719ec07bb705cdc8c1ab87de491e2579cc6908302d572ce7ef05"
+checksum = "b13bfe3a3aef0a335151faad73c0e71230b256f12e62906a54ac8ecaba42f7be"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -7287,9 +7307,9 @@ dependencies = [
 
 [[package]]
 name = "wiggle-macro"
-version = "51.0.0"
+version = "51.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "444c57e1fd941f7ece91165dab98923f9a1495e6bfffb37f895afe8ba5a52369"
+checksum = "b11f0bb75ccff8412c06cfd015a4ecac5669e18482ed05559e4f4180ed0b2f3d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7571,6 +7591,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
+name = "wit-bindgen-rt"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b0780cf7046630ed70f689a098cd8d56c5c3b22f2a7379bbdb088879963ff96"
+dependencies = [
+ "bitflags",
+]
+
+[[package]]
 name = "wit-component"
 version = "0.263.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7640,6 +7669,12 @@ name = "xmlparser"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"

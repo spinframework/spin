@@ -121,6 +121,7 @@ impl ProviderResolver {
     }
 
     async fn resolve_variable(&self, key: &str) -> Result<String> {
+        self.internal.ensure_variable(key)?;
         for provider in &self.providers {
             if let Some(value) = provider.get(&Key(key)).await.map_err(Error::Provider)? {
                 return Ok(value);
@@ -187,6 +188,14 @@ impl Resolver {
         self.component_configs.insert(component_id, templates);
 
         Ok(())
+    }
+
+    pub fn ensure_variable(&self, key: &str) -> Result<()> {
+        if self.variables.contains_key(key) {
+            Ok(())
+        } else {
+            Err(Error::InvalidName(key.into()))
+        }
     }
 
     /// Resolves a variable value for the given path.
@@ -364,14 +373,24 @@ mod tests {
 
     use super::*;
 
-    #[derive(Debug)]
-    struct TestProvider;
+    #[derive(Debug, Default)]
+    struct TestProvider {
+        log: std::sync::Arc<std::sync::RwLock<Vec<String>>>,
+    }
+
+    impl TestProvider {
+        fn with_log(log: std::sync::Arc<std::sync::RwLock<Vec<String>>>) -> Self {
+            Self { log }
+        }
+    }
 
     #[async_trait]
     impl Provider for TestProvider {
         async fn get(&self, key: &Key) -> anyhow::Result<Option<String>> {
+            self.log.write().unwrap().push(key.as_str().to_owned());
             match key.as_ref() {
                 "required" => Ok(Some("provider-value".to_string())),
+                "test" => Ok(Some("test-value".to_string())),
                 "broken" => anyhow::bail!("broken"),
                 _ => Ok(None),
             }
@@ -405,7 +424,7 @@ mod tests {
         resolver
             .add_component_variables("test-component", [("test_key".into(), template.into())])
             .unwrap();
-        resolver.add_provider(Box::new(TestProvider));
+        resolver.add_provider(Box::new(TestProvider::default()));
         resolver.resolve("test-component", Key("test_key")).await
     }
 
@@ -448,5 +467,40 @@ mod tests {
     fn template_literal() {
         assert!(Template::new("hello").unwrap().is_literal());
         assert!(!Template::new("hello {{ world }}").unwrap().is_literal());
+    }
+
+    #[tokio::test]
+    async fn resolve_undeclared_variable_does_not_send_to_providers() {
+        let log = std::sync::Arc::new(std::sync::RwLock::new(vec![]));
+        let provider = TestProvider::with_log(log.clone());
+
+        let the_known_var = (
+            "required".into(),
+            Variable {
+                description: None,
+                default: None,
+                secret: false,
+            },
+        );
+
+        let mut resolver = ProviderResolver::new(vec![the_known_var]).unwrap();
+        resolver.add_provider(Box::new(provider));
+
+        let template = Template::new("{{ required }}").unwrap();
+        resolver
+            .resolve_template(&template)
+            .await
+            .expect("should have resolved known var");
+
+        let template = Template::new("{{ test }}").unwrap();
+        let err = resolver
+            .resolve_template(&template)
+            .await
+            .expect_err("should NOT have resolved unknown var");
+        assert!(matches!(err, Error::InvalidName(_)), "{err:?}");
+
+        let requested_vars = log.read().unwrap();
+        assert_eq!(1, requested_vars.len());
+        assert_eq!("required", requested_vars[0]);
     }
 }

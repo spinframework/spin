@@ -3,6 +3,7 @@ use std::sync::Arc;
 use futures::stream::TryStreamExt as _;
 use http_body_util::BodyExt;
 use opentelemetry_semantic_conventions::attribute as otel_attribute;
+use spin_factor_outbound_networking::config::allowed_hosts::OutboundAllowedHosts;
 use spin_factor_outbound_networking::config::blocked_networks::BlockedNetworks;
 use spin_world::MAX_HOST_BUFFERED_BYTES;
 use spin_world::v1::{
@@ -23,45 +24,14 @@ impl spin_http::Host for crate::InstanceState {
         let span = Span::current();
         record_request_fields(&span, &req);
 
-        let uri = req.uri;
+        let uri = &req.uri;
         tracing::trace!("Sending outbound HTTP to {uri:?}");
 
         if !req.params.is_empty() {
             tracing::warn!("HTTP params field is deprecated");
         }
-        let req_url = if !uri.starts_with('/') {
-            // Absolute URI
-            let is_allowed = self
-                .hooks
-                .allowed_hosts
-                .check_url(&uri, "https")
-                .await
-                .unwrap_or(false);
-            if !is_allowed {
-                return Err(HttpError::DestinationNotAllowed);
-            }
-            uri.parse().map_err(|_| HttpError::InvalidUrl)?
-        } else {
-            // Relative URI ("self" request)
-            let is_allowed = self
-                .hooks
-                .allowed_hosts
-                .check_relative_url(&["http", "https"])
-                .await
-                .unwrap_or(false);
-            if !is_allowed {
-                return Err(HttpError::DestinationNotAllowed);
-            }
 
-            let Some(origin) = &self.hooks.self_request_origin else {
-                tracing::error!(
-                    "Couldn't handle outbound HTTP request to relative URI; no origin set"
-                );
-                return Err(HttpError::InvalidUrl);
-            };
-            let path_and_query = uri.parse().map_err(|_| HttpError::InvalidUrl)?;
-            origin.clone().into_uri(Some(path_and_query))
-        };
+        let req_url = self.actual_request_url(&req).await?;
 
         // Build an http::Request for OutboundHttpInterceptor
         let mut req = {
@@ -141,6 +111,87 @@ impl spin_http::Host for crate::InstanceState {
         );
         response_from_reqwest(resp).await
     }
+}
+
+impl crate::InstanceState {
+    async fn actual_request_url(&self, req: &Request) -> Result<http::Uri, HttpError> {
+        let uri = &req.uri;
+        let allowed_hosts = &self.hooks.allowed_hosts;
+
+        if !uri.starts_with('/') {
+            // Absolute URI
+            if !Self::is_allowed_absolute(allowed_hosts, req).await {
+                return Err(HttpError::DestinationNotAllowed);
+            }
+            uri.parse().map_err(|_| HttpError::InvalidUrl)
+        } else {
+            // Relative URI ("self" request)
+            if !Self::is_allowed_relative(allowed_hosts, req).await {
+                return Err(HttpError::DestinationNotAllowed);
+            }
+
+            let Some(origin) = &self.hooks.self_request_origin else {
+                tracing::error!(
+                    "Couldn't handle outbound HTTP request to relative URI; no origin set"
+                );
+                return Err(HttpError::InvalidUrl);
+            };
+            let path_and_query = uri.parse().map_err(|_| HttpError::InvalidUrl)?;
+            Ok(origin.clone().into_uri(Some(path_and_query)))
+        }
+    }
+
+    // These functions take `OutboundAllowedHosts` instead of `self` to make testing easier
+
+    async fn is_allowed_absolute(allowed_hosts: &OutboundAllowedHosts, req: &Request) -> bool {
+        Self::is_uri_allowed_absolute(allowed_hosts, &req.uri).await
+            && Self::is_host_header_allowed(allowed_hosts, req).await
+    }
+
+    async fn is_allowed_relative(allowed_hosts: &OutboundAllowedHosts, req: &Request) -> bool {
+        Self::is_url_allowed_relative(allowed_hosts).await
+            && Self::is_host_header_allowed(allowed_hosts, req).await
+    }
+
+    async fn is_url_allowed_relative(allowed_hosts: &OutboundAllowedHosts) -> bool {
+        allowed_hosts
+            .check_relative_url(&["http", "https"])
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn is_uri_allowed_absolute(allowed_hosts: &OutboundAllowedHosts, uri: &str) -> bool {
+        allowed_hosts.check_url(uri, "https").await.unwrap_or(false)
+    }
+
+    async fn is_host_header_allowed(allowed_hosts: &OutboundAllowedHosts, req: &Request) -> bool {
+        let host_headers = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("Host"))
+            .map(|(_, v)| v);
+
+        // Can't use `.all` here because the body is async
+        for host in host_headers {
+            let allowed = if host.starts_with("/") {
+                Self::is_url_allowed_relative(allowed_hosts).await
+            } else {
+                let scheme = parse_scheme(&req.uri).unwrap_or_else(|| "https".into());
+                let schemed_host = format!("{scheme}://{host}");
+                Self::is_uri_allowed_absolute(allowed_hosts, &schemed_host).await
+            };
+            if !allowed {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
+fn parse_scheme(uri: &str) -> Option<String> {
+    let url = url::Url::parse(uri).ok()?;
+    Some(url.scheme().to_owned())
 }
 
 /// Resolves DNS using Tokio's resolver, filtering out blocked IPs.
@@ -315,4 +366,140 @@ fn headers_from_map(map: &http::HeaderMap) -> Vec<(String, String)> {
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use futures::FutureExt;
+    use spin_factor_outbound_networking::config::allowed_hosts::{
+        AllowedHostConfig, AllowedHostsConfig,
+    };
+
+    fn allowed_hostify(allowed_hosts_list: &[&str]) -> OutboundAllowedHosts {
+        let allowed_host_configs = allowed_hosts_list
+            .iter()
+            .map(|s| AllowedHostConfig::parse(*s).unwrap())
+            .collect();
+        let allowed_hosts_config = AllowedHostsConfig::SpecificHosts(allowed_host_configs);
+        let allowed_hosts_config_fut = async move { Ok(Arc::new(allowed_hosts_config)) };
+        OutboundAllowedHosts::new(allowed_hosts_config_fut.boxed().shared(), None, false)
+    }
+
+    fn headers(host_headers: &[&str]) -> Vec<(String, String)> {
+        host_headers
+            .iter()
+            .map(|h| ("Host".into(), (*h).into()))
+            .collect()
+    }
+
+    fn requestify(uri: &str, host_headers: &[&str]) -> Request {
+        let headers = headers(host_headers);
+        Request {
+            method: Method::Get,
+            uri: uri.into(),
+            headers,
+            params: vec![],
+            body: None,
+        }
+    }
+
+    async fn assert_allowed_absolute(
+        uri: &str,
+        host_headers: &[&str],
+        allowed_hosts_list: &[&str],
+    ) {
+        let allowed_hosts = allowed_hostify(allowed_hosts_list);
+        let req = requestify(uri, host_headers);
+
+        assert!(
+            crate::InstanceState::is_allowed_absolute(&allowed_hosts, &req).await,
+            "expected {uri} to validate against {allowed_hosts_list:?}"
+        );
+    }
+
+    async fn assert_not_allowed_absolute(
+        uri: &str,
+        host_headers: &[&str],
+        allowed_hosts_list: &[&str],
+    ) {
+        let allowed_hosts = allowed_hostify(allowed_hosts_list);
+        let req = requestify(uri, host_headers);
+
+        assert!(
+            !crate::InstanceState::is_allowed_absolute(&allowed_hosts, &req).await,
+            "expected {uri} to validate against {allowed_hosts_list:?}"
+        );
+    }
+
+    async fn assert_allowed_relative(
+        uri: &str,
+        host_headers: &[&str],
+        allowed_hosts_list: &[&str],
+    ) {
+        let allowed_hosts = allowed_hostify(allowed_hosts_list);
+        let req = requestify(uri, host_headers);
+
+        assert!(
+            crate::InstanceState::is_allowed_relative(&allowed_hosts, &req).await,
+            "expected {uri} to validate against {allowed_hosts_list:?}"
+        );
+    }
+
+    async fn assert_not_allowed_relative(
+        uri: &str,
+        host_headers: &[&str],
+        allowed_hosts_list: &[&str],
+    ) {
+        let allowed_hosts = allowed_hostify(allowed_hosts_list);
+        let req = requestify(uri, host_headers);
+
+        assert!(
+            !crate::InstanceState::is_allowed_relative(&allowed_hosts, &req).await,
+            "expected {uri} to validate against {allowed_hosts_list:?}"
+        );
+    }
+
+    async fn assert_allowed(uri: &str, host_headers: &[&str], allowed_hosts_list: &[&str]) {
+        if uri.starts_with('/') {
+            assert_allowed_relative(uri, host_headers, allowed_hosts_list).await
+        } else {
+            assert_allowed_absolute(uri, host_headers, allowed_hosts_list).await
+        }
+    }
+
+    async fn assert_not_allowed(uri: &str, host_headers: &[&str], allowed_hosts_list: &[&str]) {
+        if uri.starts_with('/') {
+            assert_not_allowed_relative(uri, host_headers, allowed_hosts_list).await
+        } else {
+            assert_not_allowed_absolute(uri, host_headers, allowed_hosts_list).await
+        }
+    }
+
+    #[tokio::test]
+    async fn validates_hosts() {
+        let allowed = &["https://okay.com", "https://legit.com"];
+
+        assert_allowed("https://okay.com/", &[], allowed).await;
+        assert_allowed("https://okay.com/", &["okay.com"], allowed).await;
+        assert_allowed("https://okay.com/", &["legit.com"], allowed).await;
+        assert_allowed("https://okay.com/", &["okay.com", "legit.com"], allowed).await;
+
+        assert_not_allowed("https://crimes.com/", &[], allowed).await;
+        assert_not_allowed("https://crimes.com/", &["legit.com"], allowed).await;
+        assert_not_allowed("https://crimes.com/", &["evil.com"], allowed).await;
+
+        assert_not_allowed("https://okay.com/", &["evil.com"], allowed).await;
+        assert_not_allowed("https://okay.com/", &["okay.com", "evil.com"], allowed).await;
+
+        let allowed = &["https://okay.com", "http://self"];
+
+        assert_allowed("/foo", &[], allowed).await;
+        assert_allowed("/foo", &["okay.com"], allowed).await;
+        assert_not_allowed("/foo", &["evil.com"], allowed).await;
+        assert_not_allowed("/foo", &["okay.com", "evil.com"], allowed).await;
+
+        let allowed = &["http://okay.com"];
+        assert_allowed("http://okay.com/", &["okay.com"], allowed).await;
+    }
 }
