@@ -1,0 +1,13 @@
+spin_manifest_version = 2
+
+[application]
+name = "probe-mysql-open-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/mysql"
+component = "probe-mysql-open"
+
+[component.probe-mysql-open]
+source = "../../components/target/wasm32-wasip2/release/probe_mysql_open.wasm"
+allowed_outbound_hosts = ["mysql://127.0.0.1:53306"]

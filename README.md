@@ -22,6 +22,56 @@ Spin offers a simple CLI that helps you create, distribute, and execute
 applications, and in the next sections we will learn more about Spin
 applications and how to get started.
 
+## Benchmarks
+
+This fork includes `spin-fast-http`, a share-nothing per-core `SO_REUSEPORT` HTTP engine with warm Wasmtime pooling, AOT `.cwasm` caching, Mailbox v2, standard WASIp2/WASIp3, `lean:crypto/v1`, HTTP/2 (`h2`/`h2c`), gzip compression, SSE streaming, fast-path Variables, Key-Value (WAL + pooled readers), SQLite (WAL + pooled `rusqlite`), PostgreSQL, MySQL (per-DSN `mysql_async::Pool`), Outbound Redis (shared `MultiplexedConnection`), Outbound HTTP, and concurrent Redis trigger dispatch. The `spin.toml` manifest, the Spin SDKs and the SpinKube deployment model are unchanged, and `SPIN_DISABLE_FAST_HTTP=1` falls back to Stock Spin. [FORK.md](./FORK.md) maps every change, lists where behaviour differs from Stock Spin, and documents each switch.
+
+All results below were measured on an 8-vCPU Linux host with **4 dedicated server vCPUs (`taskset -c 0-3`)** and **4 separate load-generator vCPUs (`taskset -c 4-7`)**, `oha -z 5s -c 64`, 100% HTTP 200.
+
+### 1. Uniform Rust Todo App ([`benchmarks/todo-rust/`](./benchmarks/todo-rust/))
+
+Every runtime serves identical responses from the same `shared-todo` crate (`axum` + `sqlx` native baseline). Run `./benchmarks/todo-rust/run.sh` to reproduce.
+
+| Route | Native Rust (`axum`) | Stock Spin | **Fast Spin (Mailbox v2)** | **Fast Spin (WASIp2)** | **Fast Spin (WASIp3)** |
+|---|---:|---:|---:|---:|---:|
+| **`GET /`** *(SSR HTML, 4.3 KB)* | 240.6k req/s | 1.6k–34.2k | **256.6k req/s** *(**1.07x Axum**)* | **246.8k req/s** *(**1.03x Axum**)* | **90.5k req/s** *(2.6x Stock)* |
+| **`GET /api/todos`** *(JSON, 1.3 KB)* | 283.7k req/s | 16.8k–33.4k | **418.0k req/s** *(**1.47x Axum**)* | **315.6k req/s** *(**1.11x Axum**)* | **97.2k req/s** *(2.9x Stock)* |
+| **`GET /assets/app.css`** *(CSS, 4.1 KB)* | 319.8k req/s | 1.6k–34.5k | **394.9k req/s** *(**1.23x Axum**)* | **364.5k req/s** *(**1.14x Axum**)* | **102.7k req/s** *(3.0x Stock)* |
+| **`GET /api/todos/db`** *(SQLite, 1.3 KB)* | 21.0k req/s | 1.7k req/s | **15.8k req/s** *(9.3x Stock)* | **17.3k req/s** *(10.3x Stock)* | **19.0k req/s** *(**11.3x Stock**)* |
+
+### 2. Real-World Full Apps (`GET /`, Native `axum` Baseline)
+
+| App & ABI | Native Rust (`axum`) | Stock Spin | **Fast Spin** | vs Stock Spin | vs Native `axum` |
+|---|---:|---:|---:|---:|---:|
+| **Leptos SSR — Mailbox v2** | 27.1k req/s | 1.5k req/s | **50.2k req/s** *(51.9k peak)* | **33.2x** | **1.85x faster** |
+| **Leptos SSR — WASIp3** | 27.1k req/s | 16.1k req/s | **29.4k req/s** *(32.2k peak)* | **1.83x** | **1.08x faster** |
+| **Leptos SSR — WASIp2** | 27.1k req/s | 5.6k req/s | **26.8k req/s** *(27.3k peak)* | **4.77x** | 0.99x *(parity)* |
+| **Laravel-WASI Inertia SSR — WASIp2** *(8.5 KB)* | 42.6k req/s | 1.42k req/s | **35.0k req/s** | **24.7x** | 0.82x |
+| **Laravel-WASI Inertia SSR — WASIp3** *(8.5 KB)* | 42.6k req/s | 9.6k req/s | **18.7k req/s** | **1.95x** | 0.44x |
+
+### 3. Spin Features: Before vs After ([`benchmarks/features-rust/`](./benchmarks/features-rust/))
+
+Same 4vCPU vs 4vCPU harness (`oha -z 5s -c 64`, 100% HTTP 200; Redis trigger: 10,000 pipelined `PUBLISH` messages). Run `./benchmarks/features-rust/run.sh` to reproduce.
+
+| Spin Feature | Native Rust (`axum`) | Stock Spin | Before (Unoptimized) | **After (Optimized)** | Speedup vs Before |
+|---|---:|---:|---:|---:|---:|
+| **Variables** (`GET /variables`) | 303.2k req/s | 10.9k req/s | 12.5k req/s *(fallback)* | **75.2k req/s** *(fast WASIp3)* | **6.0x** |
+| **Key-Value** (`GET /kv`) | 78.9k req/s | 11.7k req/s | 10.8k req/s *(fallback)* | **59.5k req/s** *(inline WAL readers)* | **5.5x** |
+| **SQLite** (`GET /sqlite`) | 41.8k req/s | 1.7k req/s | 14.6k req/s *(fast WASIp3)* | **27.3k req/s** *(inline WAL + buffered)* | **1.87x** *(16.8x Stock)* |
+| **PostgreSQL** (`GET /pg`) | 23.9k req/s | 1.85k req/s | 1.92k req/s *(fallback)* | **13.5k req/s** *(`prepare_cached` + pool)* | **7.0x** |
+| **MySQL** (`GET /mysql`) | 25.7k req/s | 35 req/s | 244 req/s *(no pooling)* | **12.5k req/s** *(tuned pool + buffered)* | **51.3x** |
+| **Outbound Redis** (`GET /redis`) | 122.2k req/s | 1.58k req/s | 1.66k req/s *(no pooling)* | **35.3k req/s** *(zero-alloc mux cache)* | **21.3x** |
+| **Outbound HTTP** (`GET /outbound-http`) | 96.7k req/s | 1.70k req/s | 1.70k req/s *(fallback)* | **31.4k req/s** *(per-worker `HttpClients`)* | **18.5x** |
+| **Redis Trigger** (`bench:trigger`, 10k msgs) | — | 3.42k msg/s | 3.42k msg/s *(serial)* | **21.1k msg/s** *(cached + concurrent)* | **6.18x** |
+
+### Runtime behavior and settings
+
+Fast WASIp3 HTTP actors handle up to 1,024 requests before recycling. Fast WASIp2, Mailbox and the standard HTTP executor default to 128. Use `--max-instance-reuse-count` to override these limits. Guest linear memory and globals persist between calls on a reused instance.
+
+WASIp3 Redis actors handle up to `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT` messages (default 128). Set it to `1` for a fresh instance per message. All subscribers share the Wasmtime store budget and an idle cache capped by `SPIN_REDIS_MAX_IDLE_ACTORS` (default 64). After a successful return, Spin drives pending guest tasks in the message's consumer span before caching the actor. `SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS` (default 60) limits this drain; a timeout logs an error and retires the actor. Once idle, actors expire after the same interval or sooner if another component needs the slot.
+
+PostgreSQL uses safe `deadpool_postgres::RecyclingMethod::Clean` connection recycling by default. Operators can explicitly opt into lower-latency unchecked reuse with `SPIN_OUTBOUND_PG_FAST_RECYCLING=1`. MySQL keeps `mysql_async`'s reset-on-checkout behavior by default; a datasource URL may explicitly opt out with `reset_connection=false`.
+
 ## Getting started
 
 See the [Install Spin](https://spinframework.dev/install) page of the [Spin documentation](https://spinframework.dev) for a detailed
@@ -134,4 +184,3 @@ You can find the contributing guide [here](https://spinframework.dev/contributin
 Follow us on Twitter: [@spinframework](https://twitter.com/spinframework)
 
 You can join the Spin community in the [Spin CNCF Slack channel](https://cloud-native.slack.com/archives/C089NJ9G1V0) where you can ask questions, get help, and show off the cool things you are doing with Spin!
-

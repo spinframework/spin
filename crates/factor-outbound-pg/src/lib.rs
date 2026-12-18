@@ -13,6 +13,7 @@ use runtime_config::RuntimeConfig;
 use spin_factor_otel::OtelFactorState;
 use spin_factor_outbound_networking::{
     ConnectionSemaphore, OutboundNetworkingFactor, build_connection_semaphore,
+    config::allowed_hosts::OutboundAllowedHosts,
 };
 use spin_factors::{
     ConfigureAppContext, Factor, PrepareContext, RuntimeFactors, SelfInstanceBuilder, anyhow,
@@ -26,6 +27,35 @@ pub struct AppState<CF> {
     pub client_factories: HashMap<String, Arc<CF>>,
     /// Semaphore to limit concurrent outbound PostgreSQL connections.
     pub semaphore: ConnectionSemaphore,
+}
+
+impl<CF> Clone for AppState<CF> {
+    fn clone(&self) -> Self {
+        Self {
+            client_factories: self.client_factories.clone(),
+            semaphore: self.semaphore.clone(),
+        }
+    }
+}
+
+impl<CF: ClientFactory> AppState<CF> {
+    /// Build a standalone PostgreSQL [`InstanceState`] outside `FactorsExecutor`
+    /// (used by `spin-fast-http` to preserve identical allowlist, pooling, and semaphore semantics).
+    pub fn build_instance_state(
+        &self,
+        component_id: &str,
+        allowed_hosts: OutboundAllowedHosts,
+    ) -> Option<InstanceState<CF>> {
+        let cf = self.client_factories.get(component_id)?.clone();
+        Some(InstanceState {
+            allowed_host_checker: AllowedHostChecker::new(allowed_hosts),
+            client_factory: cf,
+            connections: Default::default(),
+            otel: OtelFactorState::default(),
+            builders: Default::default(),
+            semaphore: self.semaphore.clone(),
+        })
+    }
 }
 
 impl<CF: ClientFactory> Factor for OutboundPgFactor<CF> {

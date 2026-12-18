@@ -1,0 +1,12 @@
+spin_manifest_version = 2
+
+[application]
+name = "probe-noop-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/noop"
+component = "probe-noop"
+
+[component.probe-noop]
+source = "../../components/target/wasm32-wasip2/release/probe_noop.wasm"

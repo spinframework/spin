@@ -119,6 +119,7 @@ impl Factor for OutboundNetworkingFactor {
             socket_connection_semaphore,
             global_connection_semaphore,
             app_id,
+            disallowed_host_handler: self.disallowed_host_handler.clone(),
         })
     }
 
@@ -208,6 +209,17 @@ impl Factor for OutboundNetworkingFactor {
     }
 }
 
+/// Per-component outbound networking state built outside `FactorsExecutor`
+/// (used by `spin-fast-http` to preserve identical allowlist, blocked-networks,
+/// and TLS config semantics).
+#[derive(Clone)]
+pub struct ComponentNetworkingState {
+    pub allowed_hosts: OutboundAllowedHosts,
+    pub blocked_networks: BlockedNetworks,
+    pub component_tls_configs: ComponentTlsClientConfigs,
+}
+
+#[derive(Clone)]
 pub struct AppState {
     /// Component ID -> Allowed host list
     component_allowed_hosts: HashMap<String, Arc<[String]>>,
@@ -225,6 +237,8 @@ pub struct AppState {
     /// Identifier of this app, used for tenant attribution on tracing events emitted by
     /// outbound factors' connection semaphores. Resolved once at configure-app time.
     app_id: Arc<str>,
+    /// Optional handler invoked when a host is disallowed.
+    disallowed_host_handler: Option<Arc<dyn DisallowedHostHandler>>,
 }
 
 impl AppState {
@@ -232,6 +246,52 @@ impl AppState {
     /// connection semaphores so rejection tracing events carry tenant attribution.
     pub fn app_id(&self) -> Arc<str> {
         self.app_id.clone()
+    }
+
+    /// Returns `true` when raw WASI TCP/UDP sockets are subject to a configured
+    /// connection semaphore (per-socket or app-wide global quota).
+    pub fn has_socket_connection_semaphore(&self) -> bool {
+        self.socket_connection_semaphore.is_some() || self.global_connection_semaphore.is_some()
+    }
+
+    /// Build standalone per-component networking state outside `FactorsExecutor`.
+    pub fn build_component_networking_state(
+        &self,
+        component_id: &str,
+        resolver: Arc<spin_factor_variables::ExpressionResolver>,
+    ) -> Option<ComponentNetworkingState> {
+        let hosts = self.component_allowed_hosts.get(component_id)?.clone();
+        let is_empty = hosts.is_empty();
+        let component_ids: Vec<String> = self.component_allowed_hosts.keys().cloned().collect();
+        let allowed_hosts_future = async move {
+            let prepared = resolver.prepare().await.inspect_err(|err| {
+                tracing::error!(
+                    %err, "error.type" = "variable_resolution_failed",
+                    "Error resolving variables when checking request against allowed outbound hosts",
+                );
+            })?;
+            AllowedHostsConfig::parse(&hosts, &prepared, &component_ids).inspect_err(|err| {
+                tracing::error!(
+                    %err, "error.type" = "invalid_allowed_hosts",
+                    "Error parsing allowed outbound hosts",
+                );
+            })
+        }
+        .map(|res| res.map(Arc::new).map_err(Arc::new))
+        .boxed()
+        .shared();
+        let allowed_hosts = OutboundAllowedHosts::new(
+            allowed_hosts_future,
+            self.disallowed_host_handler.clone(),
+            is_empty,
+        );
+        Some(ComponentNetworkingState {
+            allowed_hosts,
+            blocked_networks: self.blocked_networks.clone(),
+            component_tls_configs: self
+                .tls_client_configs
+                .get_component_tls_configs(component_id),
+        })
     }
 }
 

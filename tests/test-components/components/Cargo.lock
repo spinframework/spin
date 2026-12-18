@@ -2272,6 +2272,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bb00254d5051d69730ee32580b7373592f10ad786757c372f0f2c7b61f86a2c"
 dependencies = [
  "bitflags",
+ "futures",
  "wit-bindgen-rust-macro 0.54.0",
 ]
 

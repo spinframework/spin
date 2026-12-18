@@ -138,6 +138,7 @@ impl Factor for KeyValueFactor {
 
 type AppStoreManager = DelegatingStoreManager;
 
+#[derive(Clone)]
 pub struct AppState {
     /// The store manager for the app.
     ///
@@ -170,6 +171,24 @@ impl AppState {
     /// Get a store by label.
     pub async fn get_store(&self, label: &str) -> Option<Arc<dyn Store>> {
         self.store_manager.get(label).await.ok()
+    }
+
+    /// Build a standalone [`KeyValueDispatch`] for a component outside `FactorsExecutor`
+    /// (used by `spin-fast-http` to enforce identical `key_value_stores` ACLs and concurrency
+    /// semaphore limits on the fast path).
+    pub fn build_instance_state(&self, component_id: &str) -> KeyValueDispatch {
+        let allowed_stores = self
+            .component_allowed_stores
+            .get(component_id)
+            .cloned()
+            .unwrap_or_default();
+        KeyValueDispatch::new_with_capacity_and_semaphore(
+            allowed_stores,
+            self.store_manager.clone(),
+            u32::MAX,
+            self.semaphore.clone(),
+            OtelFactorState::default(),
+        )
     }
 }
 

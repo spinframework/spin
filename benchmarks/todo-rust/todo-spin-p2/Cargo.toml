@@ -1,0 +1,18 @@
+[package]
+name = "todo-spin-p2"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+shared-todo = { path = "../shared-todo" }
+wasi = "=0.14.7"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

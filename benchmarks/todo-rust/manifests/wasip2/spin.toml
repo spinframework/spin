@@ -1,0 +1,20 @@
+spin_manifest_version = 2
+
+[application]
+name = "todo-wasip2"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/api/todos/db"
+component = "db"
+
+[[trigger.http]]
+route = "/..."
+component = "app"
+
+[component.app]
+source = "../../todo-spin-p2/target/wasm32-wasip2/release/todo_spin_p2.wasm"
+
+[component.db]
+source = "../../todo-spin-sqlite/target/wasm32-wasip2/release/todo_spin_sqlite.wasm"
+sqlite_databases = ["default"]

@@ -13,6 +13,22 @@ address = "redis://localhost:%{port=6379}"
 channel = "my-channel"
 component = "hello"
 
+[[trigger.redis]]
+channel = "other-channel"
+component = "other"
+
+[[trigger.redis]]
+channel = "shared"
+component = "hello"
+
+[[trigger.redis]]
+channel = "shared"
+component = "other"
+
+[component.other]
+source = "%{source=redis-async-trigger-smoke-test}"
+key_value_stores = ["default"]
+
 [component.hello]
 source = "%{source=redis-async-trigger-smoke-test}"
 key_value_stores = ["default"]

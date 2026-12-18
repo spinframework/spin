@@ -70,11 +70,18 @@ impl ProviderResolver {
 
     /// Resolves the given template.
     pub async fn resolve_template(&self, template: &Template) -> Result<String> {
-        let mut resolved_parts: Vec<Cow<str>> = Vec::with_capacity(template.parts().len());
-        for part in template.parts() {
+        let parts = template.parts().as_slice();
+        if let [part] = parts {
+            return match part {
+                Part::Lit(lit) => Ok(lit.to_string()),
+                Part::Expr(var) => self.resolve_variable(var.as_ref()).await,
+            };
+        }
+        let mut resolved_parts: Vec<Cow<str>> = Vec::with_capacity(parts.len());
+        for part in parts {
             resolved_parts.push(match part {
                 Part::Lit(lit) => lit.as_ref().into(),
-                Part::Expr(var) => self.resolve_variable(var).await?.into(),
+                Part::Expr(var) => self.resolve_variable(var.as_ref()).await?.into(),
             });
         }
         Ok(resolved_parts.concat())

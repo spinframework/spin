@@ -70,15 +70,14 @@ impl EnvVariablesProvider {
     }
 
     /// Gets the value of a variable from the environment.
-    fn get_sync(&self, key: &Key) -> anyhow::Result<Option<String>> {
-        let prefix = self
-            .prefix
-            .clone()
-            .unwrap_or_else(|| DEFAULT_ENV_PREFIX.to_string());
-
+    fn env_key(&self, key: &Key) -> String {
+        let prefix = self.prefix.as_deref().unwrap_or(DEFAULT_ENV_PREFIX);
         let upper_key = key.as_ref().to_ascii_uppercase();
-        let env_key = format!("{prefix}_{upper_key}");
+        format!("{prefix}_{upper_key}")
+    }
 
+    fn get_sync(&self, key: &Key) -> anyhow::Result<Option<String>> {
+        let env_key = self.env_key(key);
         self.query_env(&env_key)
     }
 
@@ -130,7 +129,23 @@ fn load_dotenv(dotenv_path: &Path) -> anyhow::Result<HashMap<String, String>> {
 impl Provider for EnvVariablesProvider {
     #[instrument(name = "spin_variables.get_from_env", level = Level::DEBUG, skip(self), err(level = Level::INFO))]
     async fn get(&self, key: &Key) -> anyhow::Result<Option<String>> {
-        tokio::task::block_in_place(|| self.get_sync(key))
+        let env_key = self.env_key(key);
+        match (self.env_fetcher)(&env_key) {
+            Err(std::env::VarError::NotPresent) => {
+                if self.dotenv_cache.get().is_none()
+                    && let Some(path) = self.dotenv_path.clone()
+                {
+                    let cache = tokio::task::spawn_blocking(move || load_dotenv(&path))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("dotenv load task failed: {e}"))??;
+                    let _ = self.dotenv_cache.set(cache);
+                }
+                self.get_dotenv(&env_key)
+            }
+            other => other
+                .map(Some)
+                .with_context(|| format!("failed to resolve env var {env_key}")),
+        }
     }
 
     fn may_resolve(&self, key: &Key) -> bool {

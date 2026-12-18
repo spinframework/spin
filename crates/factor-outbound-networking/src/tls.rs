@@ -9,7 +9,7 @@ use anyhow::{Context, ensure};
 use crate::runtime_config::{ClientCertRuntimeConfig, ClientTlsRuntimeConfig};
 
 /// TLS client configs
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct TlsClientConfigs {
     /// Shared map of component ID -> HostTlsClientConfigs
     component_host_tls_client_configs: HashMap<String, HostTlsClientConfigs>,

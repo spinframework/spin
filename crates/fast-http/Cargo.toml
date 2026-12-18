@@ -1,0 +1,46 @@
+[package]
+name = "spin-fast-http"
+version = { workspace = true }
+authors = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+aes = "0.8"
+anyhow = { workspace = true }
+bytes = { workspace = true }
+cbc = { version = "0.1", features = ["std"] }
+flate2 = { workspace = true }
+getrandom = "0.2"
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+memchr = "2"
+reqwest = { workspace = true }
+ring = "0.17"
+sha2 = { workspace = true }
+socket2 = { version = "0.5", features = ["all"] }
+spin-factor-key-value = { path = "../factor-key-value" }
+spin-factor-outbound-http = { path = "../factor-outbound-http" }
+spin-factor-outbound-mysql = { path = "../factor-outbound-mysql" }
+spin-factor-outbound-networking = { path = "../factor-outbound-networking" }
+spin-factor-outbound-pg = { path = "../factor-outbound-pg" }
+spin-factor-outbound-redis = { path = "../factor-outbound-redis" }
+spin-factor-sqlite = { path = "../factor-sqlite" }
+spin-factor-variables = { path = "../factor-variables" }
+spin-http-routes = { path = "../routes" }
+spin-world = { path = "../world" }
+tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync", "macros", "signal"] }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+wasmparser = { workspace = true }
+wasmtime = { workspace = true }
+wasmtime-wasi = { workspace = true }
+wasmtime-wasi-http = { workspace = true }
+
+[dev-dependencies]
+wat = "1"
+
+[lints]
+workspace = true

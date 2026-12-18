@@ -95,6 +95,11 @@ impl ConnectionSemaphore {
         }
     }
 
+    /// Returns `true` if either a global or factor-specific connection limit is configured.
+    pub fn is_limited(&self) -> bool {
+        self.global.is_some() || self.factor_specific.is_some()
+    }
+
     /// Records that the semaphore just served a successful acquire, re-arming the rejection
     /// warning so the next rejection is logged again.
     fn mark_serving(&self) {

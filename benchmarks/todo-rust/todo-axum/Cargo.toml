@@ -1,0 +1,17 @@
+[package]
+name = "todo-axum"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+shared-todo = { path = "../shared-todo" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

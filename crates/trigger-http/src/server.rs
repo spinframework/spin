@@ -95,6 +95,10 @@ pub struct HttpServer<F: RuntimeFactors> {
     output_format: OutputFormat,
     /// Hard Wasmtime request deadline for direct HTTP executor paths.
     request_deadline: Option<Duration>,
+    /// WASIp3-only per-request timeout (honors `--request-timeout`).
+    wasip3_request_timeout: Option<Duration>,
+    /// Maximum instance reuse count for fast-path pools (honors `--max-instance-reuse-count`).
+    max_instance_reuse_count: Option<usize>,
     /// Request router.
     router: Router,
     /// The app being triggered.
@@ -195,6 +199,16 @@ impl<F: RuntimeFactors> HttpServer<F> {
             component_handler_types,
             output_format,
             request_deadline: reuse_config.request_deadline,
+            wasip3_request_timeout: reuse_config.request_timeout.map(|r| match r {
+                crate::Range::Value(d) => d,
+                // `Range::Bounds(lo, hi)` is half-open `[lo, hi)`, so clamp strictly below `hi`.
+                crate::Range::Bounds(lo, hi) => hi.saturating_sub(Duration::from_nanos(1)).max(lo),
+            }),
+            // The standard executor's conservative reuse default protects against
+            // unbounded guest memory growth. The fast engine is explicitly built
+            // around long-lived actors and has its own higher default, so only
+            // override it when the user supplied a non-default reuse count.
+            max_instance_reuse_count: crate::fast_reuse_count_override(reuse_config),
         })
     }
 
@@ -232,6 +246,47 @@ impl<F: RuntimeFactors> HttpServer<F> {
 
     /// Serve incoming requests over the provided [`TcpListener`].
     pub async fn serve(self: Arc<Self>) -> anyhow::Result<()> {
+        // Try the share-nothing per-core engine in `spin-fast-http` first. It serves the app
+        // only when every component is an eligible WASIp2 or WASIp3 HTTP component (see
+        // `try_build_fast_server`). Anything else (WAGI, legacy Spin HTTP, mounted files,
+        // component dependencies, unsupported imports) is served by the standard Hyper +
+        // FactorsExecutor server below, as is everything when `SPIN_DISABLE_FAST_HTTP` is set.
+        if let Some((fast_server, scheme)) = self.try_build_fast_server()? {
+            let (first_listener, actual_addr) = if self.find_free_port {
+                self.search_for_free_port_reuseport()?
+            } else {
+                fast_server.bind_first().map_err(|err| {
+                    if err
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == ErrorKind::AddrInUse)
+                    {
+                        anyhow::anyhow!(
+                            "{} is already in use. To have Spin search for a free port, use the --find-free-port option.",
+                            self.listen_addr
+                        )
+                    } else {
+                        err
+                    }
+                })?
+            };
+            let _ = self.local_addr.set(actual_addr);
+            self.print_startup_msgs_for_addr(scheme, actual_addr)?;
+            struct ShutdownGuard(tokio::sync::watch::Sender<bool>);
+            impl Drop for ShutdownGuard {
+                fn drop(&mut self) {
+                    let _ = self.0.send(true);
+                }
+            }
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let _shutdown_guard = ShutdownGuard(shutdown_tx);
+            tokio::task::spawn_blocking(move || {
+                fast_server.serve_blocking_with_first_and_shutdown(first_listener, shutdown_rx)
+            })
+            .await
+            .context("spin-fast-http worker pool panicked")??;
+            return Ok(());
+        }
+
         let listener: TcpListener = if self.find_free_port {
             self.search_for_free_port().await?
         } else {
@@ -252,6 +307,253 @@ impl<F: RuntimeFactors> HttpServer<F> {
             self.serve_http(listener).await?;
         }
         Ok(())
+    }
+
+    fn search_for_free_port_reuseport(
+        &self,
+    ) -> anyhow::Result<(std::net::TcpListener, SocketAddr)> {
+        let mut addr = self.listen_addr;
+        for _ in 1..=MAX_RETRIES {
+            if addr.port() == u16::MAX {
+                anyhow::bail!(
+                    "Couldn't find a free port as we've reached the maximum port number. Consider retrying with a lower base port."
+                );
+            }
+            match spin_fast_http::http1::bind_first_reuseport(addr) {
+                Ok(listener) => {
+                    let local = listener.local_addr()?;
+                    return Ok((listener, local));
+                }
+                Err(_) => {
+                    addr.set_port(addr.port() + 1);
+                }
+            }
+        }
+        anyhow::bail!(
+            "Couldn't find a free port in the range {}-{}. Consider retrying with a different base port.",
+            self.listen_addr.port(),
+            self.listen_addr.port() + MAX_RETRIES
+        )
+    }
+
+    fn try_build_fast_server(
+        self: &Arc<Self>,
+    ) -> anyhow::Result<Option<(spin_fast_http::FastHttpServer, &'static str)>> {
+        if std::env::var_os("SPIN_DISABLE_FAST_HTTP").is_some() {
+            return Ok(None);
+        }
+
+        let sqlite_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_sqlite::SqliteFactor>()
+            .ok()
+            .cloned();
+        let variables_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_variables::VariablesFactor>()
+            .ok()
+            .cloned();
+        let key_value_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_key_value::KeyValueFactor>()
+            .ok()
+            .cloned();
+        let outbound_networking_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_networking::OutboundNetworkingFactor>()
+            .ok()
+            .cloned();
+        let outbound_pg_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_pg::OutboundPgFactor>()
+            .ok()
+            .cloned();
+        let outbound_mysql_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_mysql::OutboundMysqlFactor>()
+            .ok()
+            .cloned();
+        let outbound_redis_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_redis::OutboundRedisFactor>()
+            .ok()
+            .cloned();
+        let outbound_http_app_state = self
+            .trigger_app
+            .configured_app()
+            .app_state::<spin_factor_outbound_http::OutboundHttpFactor>()
+            .ok()
+            .cloned();
+        let has_p3_networking = outbound_networking_app_state
+            .as_ref()
+            .is_some_and(|net| !net.has_socket_connection_semaphore())
+            && variables_app_state.is_some();
+
+        let mut fast_components = Vec::new();
+        let mut static_responses = HashMap::new();
+        let mut seen_components = std::collections::HashSet::new();
+
+        for (lookup_key, trigger_cfg) in &self.component_trigger_configs {
+            if let Some(sr) = &trigger_cfg.static_response {
+                let headers: Vec<(String, String)> =
+                    sr.headers().map(|(k, v)| (k.clone(), v.clone())).collect();
+                static_responses.insert(
+                    lookup_key.clone(),
+                    spin_fast_http::PreformattedStaticResponse::from_parts(
+                        sr.status(),
+                        &headers,
+                        sr.body().map(|b| b.as_bytes()),
+                    ),
+                );
+                continue;
+            }
+
+            let Some(comp_id) = &trigger_cfg.component else {
+                return Ok(None);
+            };
+            if !seen_components.insert(comp_id.clone()) {
+                continue;
+            }
+
+            // Accelerate WASIp2 and WASIp3 components; WAGI and legacy Spin 0.x use standard Spin.
+            let is_wasip3 = matches!(
+                self.component_handler_types.get(comp_id),
+                Some(HandlerType::Wasi0_3(_))
+            );
+            if !is_wasip3
+                && !matches!(
+                    self.component_handler_types.get(comp_id),
+                    Some(HandlerType::Wasi0_2(_))
+                )
+            {
+                return Ok(None);
+            }
+
+            let Some(app_comp) = self.trigger_app.app().get_component(comp_id) else {
+                return Ok(None);
+            };
+            // Fall back if the component mounts host files or composes component dependencies.
+            // Outbound hosts are supported on WASIp3 when OutboundNetworkingFactor + VariablesFactor
+            // are wired; WASIp2 components with outbound hosts stay on standard Spin.
+            let has_outbound_hosts =
+                ["allowed_outbound_hosts", "allowed_http_hosts"]
+                    .iter()
+                    .any(|k| {
+                        app_comp
+                            .locked
+                            .metadata
+                            .get(*k)
+                            .is_some_and(|v| v.as_array().is_none_or(|arr| !arr.is_empty()))
+                    });
+            let outbound_hosts_unsupported = has_outbound_hosts
+                && (!is_wasip3
+                    || !has_p3_networking
+                    || self.listen_addr.port() == 0
+                    || self.find_free_port);
+            if app_comp.files().next().is_some()
+                || !app_comp.locked.dependencies.is_empty()
+                || !app_comp.locked.trigger_dependencies.is_empty()
+                || outbound_hosts_unsupported
+            {
+                return Ok(None);
+            }
+
+            let Some(source_url) = app_comp.source().content.source.as_deref() else {
+                return Ok(None);
+            };
+            let Ok(parsed_url) = url::Url::parse(source_url) else {
+                return Ok(None);
+            };
+            let Ok(path) = parsed_url.to_file_path() else {
+                return Ok(None);
+            };
+            let Ok(wasm_bytes) = std::fs::read(&path) else {
+                return Ok(None);
+            };
+
+            let env: Vec<(String, String)> = app_comp
+                .environment()
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+
+            fast_components.push(spin_fast_http::FastComponentSpec {
+                id: comp_id.clone(),
+                wasm_bytes,
+                env,
+                allowed_outbound_hosts: Vec::new(),
+            });
+        }
+
+        let routes: Vec<_> = self.router.routes().collect();
+        let single_catchall_component = if routes.len() == 1 && static_responses.is_empty() {
+            let (route, key) = &routes[0];
+            if route.is_wildcard() && route.path() == "/" {
+                if let spin_http::routes::TriggerLookupKey::Component(id) = key {
+                    Some((id.clone(), "/...".to_owned()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let info = AppInfo::new(self.trigger_app.app());
+        let app_info_json = serde_json::to_vec_pretty(&info)?;
+
+        let (tls_acceptor, scheme, scheme_val) = if let Some(tls_cfg) = &self.tls_config {
+            (Some(tls_cfg.server_config()?), "https", Scheme::HTTPS)
+        } else {
+            (None, "http", Scheme::HTTP)
+        };
+
+        let outbound_http_self_origin = if self.listen_addr.port() != 0 && !self.find_free_port {
+            SelfRequestOrigin::create(scheme_val, &self.listen_addr.to_string()).ok()
+        } else {
+            None
+        };
+        let outbound_http_interceptor: Option<
+            Arc<dyn spin_factor_outbound_http::intercept::OutboundHttpInterceptor>,
+        > = Some(Arc::new(OutboundHttpInterceptor::new(self.clone())));
+
+        let cfg = spin_fast_http::FastHttpServerConfig {
+            listen_addr: self.listen_addr,
+            threads: spin_fast_http::detect_worker_threads(),
+            router: self.router.clone(),
+            single_catchall_component,
+            components: fast_components,
+            static_responses,
+            app_info_json,
+            tls_acceptor,
+            max_reuse_count: self.max_instance_reuse_count,
+            request_timeout: self.request_deadline,
+            wasip3_request_timeout: self.wasip3_request_timeout,
+            sqlite_app_state,
+            variables_app_state,
+            key_value_app_state,
+            outbound_networking_app_state,
+            outbound_pg_app_state,
+            outbound_mysql_app_state,
+            outbound_redis_app_state,
+            outbound_http_app_state,
+            outbound_http_self_origin,
+            outbound_http_interceptor,
+        };
+
+        match spin_fast_http::FastHttpServer::try_build(cfg)? {
+            Some(server) => Ok(Some((server, scheme))),
+            None => Ok(None),
+        }
     }
 
     async fn search_for_free_port(&self) -> anyhow::Result<TcpListener> {
@@ -639,7 +941,14 @@ impl<F: RuntimeFactors> HttpServer<F> {
     }
 
     fn print_startup_msgs(&self, scheme: &str, listener: &TcpListener) -> anyhow::Result<()> {
-        let local_addr = listener.local_addr()?;
+        self.print_startup_msgs_for_addr(scheme, listener.local_addr()?)
+    }
+
+    fn print_startup_msgs_for_addr(
+        &self,
+        scheme: &str,
+        local_addr: SocketAddr,
+    ) -> anyhow::Result<()> {
         let base_url = format!("{scheme}://{local_addr:?}");
         tracing::info!("Serving {base_url}");
 

@@ -4,7 +4,8 @@ pub mod runtime_config;
 use std::sync::Arc;
 
 use runtime_config::RuntimeConfig;
-use spin_expressions::{ProviderResolver as ExpressionResolver, Template};
+pub use spin_expressions::ProviderResolver as ExpressionResolver;
+use spin_expressions::Template;
 use spin_factor_otel::OtelFactorState;
 use spin_factors::{
     ConfigureAppContext, Factor, FactorData, InitContext, PrepareContext, RuntimeFactors,
@@ -78,6 +79,7 @@ impl Factor for VariablesFactor {
     }
 }
 
+#[derive(Clone)]
 pub struct AppState {
     expression_resolver: Arc<ExpressionResolver>,
 }
@@ -93,6 +95,16 @@ impl AppState {
 
     pub fn expression_resolver(&self) -> &Arc<ExpressionResolver> {
         &self.expression_resolver
+    }
+
+    /// Build a standalone Variables [`InstanceState`] for a component outside `FactorsExecutor`
+    /// (used by `spin-fast-http` to preserve identical variable resolution and component ACLs).
+    pub fn build_instance_state(&self, component_id: &str) -> InstanceState {
+        InstanceState {
+            component_id: component_id.to_owned(),
+            expression_resolver: self.expression_resolver.clone(),
+            otel: OtelFactorState::default(),
+        }
     }
 }
 

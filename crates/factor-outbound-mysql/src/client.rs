@@ -1,10 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use futures::{future::FutureExt as _, stream::TryStreamExt as _};
+use moka::sync::Cache;
+pub use mysql_async::Conn as MysqlClient;
 use mysql_async::consts::ColumnType;
 use mysql_async::prelude::{FromValue, Queryable as _};
-use mysql_async::{Conn as MysqlClient, Opts, OptsBuilder, SslOpts, from_value_opt};
+use mysql_async::{Opts, OptsBuilder, SslOpts, from_value_opt};
 use spin_core::async_trait;
 use spin_world::spin::mysql::mysql as v3;
 use spin_world::v2::mysql::{self as v2};
@@ -14,11 +17,53 @@ use spin_world::v2::rdbms_types::{
 use tokio::sync::{Mutex, mpsc, oneshot};
 use url::Url;
 
+/// Per-DSN cache of `mysql_async::Pool` instances shared across requests.
+#[derive(Clone)]
+pub struct MysqlPoolCache {
+    pools: Arc<Cache<String, mysql_async::Pool>>,
+}
+
+impl Default for MysqlPoolCache {
+    fn default() -> Self {
+        Self {
+            pools: Arc::new(
+                Cache::builder()
+                    .max_capacity(64)
+                    .time_to_idle(Duration::from_secs(300))
+                    .build(),
+            ),
+        }
+    }
+}
+
+impl MysqlPoolCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn get_conn(&self, address: &str) -> Result<MysqlClient> {
+        let pool = self
+            .pools
+            .try_get_with(address.to_owned(), || {
+                build_opts(address).map(mysql_async::Pool::new)
+            })
+            .map_err(|e| anyhow!("{e}"))?;
+        pool.get_conn().await.map_err(|e| anyhow!(e))
+    }
+}
+
 #[async_trait]
 pub trait Client: Send + Sync + 'static {
     async fn build_client(address: &str) -> Result<Self>
     where
         Self: Sized;
+
+    async fn build_client_pooled(address: &str, _pools: &MysqlPoolCache) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        Self::build_client(address).await
+    }
 
     async fn execute(
         &mut self,
@@ -61,6 +106,13 @@ impl Client for MysqlClient {
         let connection_pool = mysql_async::Pool::new(opts);
 
         connection_pool.get_conn().await.map_err(|e| anyhow!(e))
+    }
+
+    async fn build_client_pooled(address: &str, pools: &MysqlPoolCache) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        pools.get_conn(address).await
     }
 
     async fn execute(
@@ -137,7 +189,7 @@ impl Client for MysqlClient {
             .collect::<Vec<_>>();
         let parameters = mysql_async::Params::Positional(db_params);
 
-        let (rows_tx, rows_rx) = mpsc::channel(4);
+        let (rows_tx, rows_rx) = mpsc::channel(64);
         let (err_tx, err_rx) = oneshot::channel();
         let (columns_tx, columns_rx) = oneshot::channel();
 
@@ -368,8 +420,28 @@ fn build_opts(address: &str) -> Result<Opts, mysql_async::Error> {
         .query_pairs_mut()
         .extend_pairs(query_without_ssl);
 
+    let has_pool_param = url
+        .query_pairs()
+        .any(|(k, _)| k == "pool_min" || k == "pool_max");
+    let has_inactive_ttl_param = url
+        .query_pairs()
+        .any(|(k, _)| k == "inactive_connection_ttl");
     let opts: Opts = cleaned_url.as_str().try_into()?;
-    Ok(OptsBuilder::from_opts(opts)
+    let mut pool_opts = opts.pool_opts().clone();
+    if !has_pool_param {
+        pool_opts = pool_opts.with_constraints(
+            mysql_async::PoolConstraints::new(16, 64).expect("valid MySQL pool constraints"),
+        );
+    }
+    if !has_inactive_ttl_param {
+        // With the upstream default TTL of zero, `mysql_async` immediately
+        // discards every idle connection above the lower pool bound. Under a
+        // concurrent workload that constantly creates and closes TCP sessions.
+        // Retain connections up to the configured upper bound like native
+        // database pools do, while preserving an explicit guest override.
+        pool_opts = pool_opts.with_inactive_connection_ttl(Duration::from_secs(60));
+    }
+    let builder = OptsBuilder::from_opts(opts)
         .ssl_opts(if use_ssl {
             Some(SslOpts::default())
         } else {
@@ -377,7 +449,8 @@ fn build_opts(address: &str) -> Result<Opts, mysql_async::Error> {
         })
         .prefer_socket(false)
         .socket(None::<String>)
-        .into())
+        .pool_opts(pool_opts);
+    Ok(builder.into())
 }
 
 fn convert_value_to<T: FromValue>(value: mysql_async::Value) -> Result<T, v2::Error> {
@@ -429,10 +502,41 @@ mod test {
     }
 
     #[test]
+    fn test_mysql_pool_reset_defaults_on_but_can_be_overridden() {
+        assert!(
+            build_opts("mysql://myuser:password@127.0.0.1/db")
+                .unwrap()
+                .pool_opts()
+                .reset_connection()
+        );
+        assert!(
+            !build_opts("mysql://myuser:password@127.0.0.1/db?reset_connection=false")
+                .unwrap()
+                .pool_opts()
+                .reset_connection()
+        );
+    }
+
+    #[test]
     fn test_mysql_address_with_bad_opt_is_error() {
         // the obvious way to parse a MySQL URL can panic, so regression test to
         // remind us to do it the non-obvious way
         let address = "mysql://myuser:password@127.0.0.1/db?SsLmOdE=VERIFY_CA&pool_max=10&honk=paarp&nonsense=twaddle";
         build_opts(address).expect_err("error should have errored");
+    }
+    #[test]
+    fn test_mysql_pool_inactive_ttl_defaults_on_but_can_be_overridden() {
+        let default = build_opts("mysql://myuser:password@127.0.0.1/db").unwrap();
+        assert_eq!(
+            default.pool_opts().inactive_connection_ttl(),
+            Duration::from_secs(60)
+        );
+
+        let explicit =
+            build_opts("mysql://myuser:password@127.0.0.1/db?inactive_connection_ttl=0").unwrap();
+        assert_eq!(
+            explicit.pool_opts().inactive_connection_ttl(),
+            Duration::ZERO
+        );
     }
 }

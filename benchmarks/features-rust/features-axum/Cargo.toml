@@ -1,0 +1,19 @@
+[package]
+name = "features-axum"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8"
+futures-util = "0.3"
+redis = { version = "1.8", features = ["tokio-comp", "connection-manager"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "postgres", "mysql"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

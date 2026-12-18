@@ -21,6 +21,16 @@ use crate::types::{convert_data_type, convert_entry, to_sql_parameter, to_sql_pa
 const CONNECTION_POOL_SIZE: usize = 64;
 /// Max addresses for which to keep pools in cache.
 const CONNECTION_POOL_CACHE_CAPACITY: u64 = 16;
+const FAST_RECYCLING_ENV: &str = "SPIN_OUTBOUND_PG_FAST_RECYCLING";
+
+fn fast_recycling_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 
 /// A factory object for Postgres clients. This abstracts
 /// details of client creation such as pooling.
@@ -111,9 +121,17 @@ fn create_connection_pool(
     // but it redacts the password!
     tracing::debug!("Build new connection: {config:?}");
 
-    let mgr_config = deadpool_postgres::ManagerConfig {
-        recycling_method: deadpool_postgres::RecyclingMethod::Clean,
-    };
+    // Keep upstream's `Clean` session reset as the safe default because pools are
+    // shared by later borrowers; operators must explicitly opt into `Fast`.
+    let recycling_method =
+        if fast_recycling_enabled(std::env::var(FAST_RECYCLING_ENV).ok().as_deref()) {
+            // Explicit operator opt-in for latency-sensitive workloads. Unlike
+            // `Clean`, this does not clear session state between borrowers.
+            deadpool_postgres::RecyclingMethod::Fast
+        } else {
+            deadpool_postgres::RecyclingMethod::Clean
+        };
+    let mgr_config = deadpool_postgres::ManagerConfig { recycling_method };
 
     let mgr = if config.get_ssl_mode() == SslMode::Disable {
         deadpool_postgres::Manager::from_config(config, NoTls, mgr_config)
@@ -231,10 +249,23 @@ impl Client for PooledTokioClient {
             .map(|b| b.as_ref() as &(dyn ToSql + Sync))
             .collect();
 
-        self.as_ref()
-            .execute(&statement, params_refs.as_slice())
+        let stmt = self
+            .prepare_statement(&statement)
             .await
-            .map_err(query_failed)
+            .map_err(query_failed)?;
+
+        match self.as_ref().execute(&stmt, params_refs.as_slice()).await {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                // Evict on 0A000 so a stale cached plan is never stuck, but do not
+                // replay `execute` (a stored procedure could have committed work
+                // before a nested statement failed with 0A000).
+                if e.code() == Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED) {
+                    self.as_ref().statement_cache.remove(&statement, &[]);
+                }
+                Err(query_failed(e))
+            }
+        }
     }
 
     async fn query(
@@ -274,7 +305,7 @@ impl Client for PooledTokioClient {
 
         let (columns, mut rows) = self.query_stream(statement, params).await?;
 
-        let (rows_tx, rows_rx) = tokio::sync::mpsc::channel(4);
+        let (rows_tx, rows_rx) = tokio::sync::mpsc::channel(64);
         let (err_tx, err_rx) = tokio::sync::oneshot::channel();
 
         tokio::spawn(async move {
@@ -327,7 +358,43 @@ impl Client for PooledTokioClient {
     }
 }
 
+/// Maximum number of prepared statements cached per pooled PostgreSQL connection.
+/// Prevents unbounded Spin + PostgreSQL session memory growth on dynamic SQL
+/// while keeping static hot-path queries cached.
+const MAX_CACHED_STATEMENTS_PER_CONN: usize = 64;
+
+/// Returns `true` only when PostgreSQL rejects a cached statement plan before
+/// execution due to a schema change (`0A000` from `RevalidateCachedQuery` /
+/// `"cached plan must not change result type"`). Checking `db_err.routine()`
+/// works regardless of PostgreSQL's `lc_messages` locale while avoiding replays
+/// of stored procedures that raise an unrelated `0A000` after committing work.
+fn is_cached_plan_changed_error(err: &tokio_postgres::Error) -> bool {
+    err.as_db_error().is_some_and(|db_err| {
+        *db_err.code() == tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED
+            && (db_err.routine() == Some("RevalidateCachedQuery")
+                || db_err
+                    .message()
+                    .contains("cached plan must not change result type"))
+    })
+}
+
 impl PooledTokioClient {
+    async fn prepare_statement(
+        &self,
+        statement: &str,
+    ) -> Result<tokio_postgres::Statement, tokio_postgres::Error> {
+        let client = self.as_ref();
+        let stmt = client.prepare_cached(statement).await?;
+        if client.statement_cache.size() > MAX_CACHED_STATEMENTS_PER_CONN {
+            // Bound Spin + PostgreSQL session memory on dynamic SQL workloads;
+            // dropping the cached `tokio_postgres::Statement`s closes them server-side.
+            // Checking after `prepare_cached` preserves 100% cache hits for workloads
+            // with up to `MAX_CACHED_STATEMENTS_PER_CONN` distinct statements.
+            client.statement_cache.clear();
+        }
+        Ok(stmt)
+    }
+
     async fn query_stream(
         &self,
         statement: String,
@@ -343,18 +410,48 @@ impl PooledTokioClient {
 
         let params = to_sql_parameters(params)?;
         let stmt = self
-            .as_ref()
-            .prepare(&statement)
+            .prepare_statement(&statement)
             .await
             .map_err(query_failed)?;
-        let columns = stmt.columns().iter().map(infer_column).collect();
 
-        let results = Box::pin(
-            self.as_ref()
-                .query_raw(&stmt, params)
-                .await
-                .map_err(query_failed)?,
-        );
+        let (columns, results) = match self
+            .as_ref()
+            .query_raw(
+                &stmt,
+                params.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)),
+            )
+            .await
+        {
+            Ok(r) => (
+                stmt.columns().iter().map(infer_column).collect(),
+                Box::pin(r),
+            ),
+            Err(e) if is_cached_plan_changed_error(&e) => {
+                self.as_ref().statement_cache.remove(&statement, &[]);
+                let stmt = self
+                    .prepare_statement(&statement)
+                    .await
+                    .map_err(query_failed)?;
+                let r = self
+                    .as_ref()
+                    .query_raw(
+                        &stmt,
+                        params.iter().map(|b| b.as_ref() as &(dyn ToSql + Sync)),
+                    )
+                    .await
+                    .map_err(query_failed)?;
+                (
+                    stmt.columns().iter().map(infer_column).collect(),
+                    Box::pin(r),
+                )
+            }
+            Err(e) => {
+                if e.code() == Some(&tokio_postgres::error::SqlState::FEATURE_NOT_SUPPORTED) {
+                    self.as_ref().statement_cache.remove(&statement, &[]);
+                }
+                return Err(query_failed(e));
+            }
+        };
 
         let row_stm = results.map(move |row_res| {
             let row_res = row_res.map_err(query_failed);
@@ -398,5 +495,21 @@ impl std::fmt::Debug for ArcError {
 impl std::fmt::Display for ArcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_recycling_requires_explicit_truthy_opt_in() {
+        assert!(!fast_recycling_enabled(None));
+        assert!(!fast_recycling_enabled(Some("0")));
+        assert!(!fast_recycling_enabled(Some("false")));
+        assert!(fast_recycling_enabled(Some("1")));
+        assert!(fast_recycling_enabled(Some("true")));
+        assert!(fast_recycling_enabled(Some(" yes ")));
+        assert!(fast_recycling_enabled(Some("ON")));
     }
 }

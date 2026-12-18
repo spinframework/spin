@@ -1,0 +1,13 @@
+spin_manifest_version = 2
+
+[application]
+name = "feat-redis-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/redis"
+component = "feat-redis"
+
+[component.feat-redis]
+source = "../../components/target/wasm32-wasip2/release/feat_redis.wasm"
+allowed_outbound_hosts = ["redis://127.0.0.1:56379"]

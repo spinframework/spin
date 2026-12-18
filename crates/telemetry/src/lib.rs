@@ -23,6 +23,89 @@ pub use metrics::HistogramBuckets;
 pub use propagation::extract_trace_context;
 pub use propagation::inject_trace_context;
 
+/// Per-layer filter for Spin's stderr formatting layer.
+///
+/// Application log events are identified by a static field name, so they can be
+/// suppressed without using `EnvFilter`'s dynamic field directives. Keeping the
+/// default filter static lets tracing cache most hot-path callsites as disabled
+/// instead of re-evaluating field filters for every span and event.
+struct SpinFmtFilter {
+    inner: EnvFilter,
+}
+
+impl SpinFmtFilter {
+    fn new(inner: EnvFilter) -> Self {
+        Self { inner }
+    }
+
+    fn is_app_log(metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.fields().field("app_log").is_some()
+            || metadata.fields().field("app_log_non_utf8").is_some()
+    }
+}
+
+impl<S> tracing_subscriber::layer::Filter<S> for SpinFmtFilter {
+    fn enabled(
+        &self,
+        metadata: &tracing::Metadata<'_>,
+        cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        if Self::is_app_log(metadata) {
+            return false;
+        }
+        <EnvFilter as tracing_subscriber::layer::Filter<S>>::enabled(&self.inner, metadata, cx)
+    }
+
+    fn callsite_enabled(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if Self::is_app_log(metadata) {
+            return tracing::subscriber::Interest::never();
+        }
+        <EnvFilter as tracing_subscriber::layer::Filter<S>>::callsite_enabled(&self.inner, metadata)
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        <EnvFilter as tracing_subscriber::layer::Filter<S>>::max_level_hint(&self.inner)
+    }
+
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::span::Id,
+        cx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        <EnvFilter as tracing_subscriber::layer::Filter<S>>::on_new_span(
+            &self.inner,
+            attrs,
+            id,
+            cx,
+        );
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        cx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        <EnvFilter as tracing_subscriber::layer::Filter<S>>::on_record(&self.inner, id, values, cx);
+    }
+
+    fn on_enter(&self, id: &tracing::span::Id, cx: tracing_subscriber::layer::Context<'_, S>) {
+        <EnvFilter as tracing_subscriber::layer::Filter<S>>::on_enter(&self.inner, id, cx);
+    }
+
+    fn on_exit(&self, id: &tracing::span::Id, cx: tracing_subscriber::layer::Context<'_, S>) {
+        <EnvFilter as tracing_subscriber::layer::Filter<S>>::on_exit(&self.inner, id, cx);
+    }
+
+    fn on_close(&self, id: tracing::span::Id, cx: tracing_subscriber::layer::Context<'_, S>) {
+        <EnvFilter as tracing_subscriber::layer::Filter<S>>::on_close(&self.inner, id, cx);
+    }
+}
+
 /// Initializes telemetry for Spin using the [tracing] library.
 ///
 /// Under the hood this involves initializing a [tracing::Subscriber] with multiple [Layer]s. One
@@ -62,39 +145,44 @@ pub use propagation::inject_trace_context;
 /// metrics (e.g. those recorded on a 0.0..=1.0 scale rather than millisecond durations). Pass an
 /// empty `Vec` to use the defaults for everything.
 pub fn init(spin_version: String, histogram_buckets: Vec<HistogramBuckets>) -> anyhow::Result<()> {
-    // This layer will print all tracing library log messages to stderr.
-    let fmt_layer = fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_filter(
-            // Filter directives explained here https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives
-            EnvFilter::from_default_env()
-                // Wasmtime is too noisy
-                .add_directive("wasmtime_wasi_http=warn".parse()?)
-                // Watchexec is too noisy
-                .add_directive("watchexec=off".parse()?)
-                // We don't want to duplicate application logs
-                .add_directive("[{app_log}]=off".parse()?)
-                .add_directive("[{app_log_non_utf8}]=off".parse()?),
-        );
+    // This layer will print all tracing library log messages to stderr. The
+    // formatting layer's type is parameterized by the subscriber beneath it,
+    // so expand it separately in each conditional subscriber stack below.
+    macro_rules! stderr_fmt_layer {
+        () => {
+            fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(std::io::stderr().is_terminal())
+                .with_filter(SpinFmtFilter::new(
+                    // Filter directives explained here https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html#directives
+                    EnvFilter::from_default_env()
+                        // Wasmtime is too noisy
+                        .add_directive("wasmtime_wasi_http=warn".parse()?)
+                        // Watchexec is too noisy
+                        .add_directive("watchexec=off".parse()?),
+                ))
+        };
+    }
 
-    let otel_tracing_layer = if otel_tracing_enabled() {
-        Some(
-            traces::otel_tracing_layer(spin_version.clone())
-                .context("failed to initialize otel tracing")?,
-        )
+    // Build a registry subscriber with the layers we want to use. Do not
+    // compose a disabled optional OTel layer as `Option::None`: `Option`'s
+    // pass-through `Layer` implementation reports interest in every callsite,
+    // which would force span construction even when all real layers filter it
+    // out.
+    if otel_tracing_enabled() {
+        let otel_tracing_layer = traces::otel_tracing_layer(spin_version.clone())
+            .context("failed to initialize otel tracing")?;
+        registry()
+            .with(otel_tracing_layer)
+            .with(stderr_fmt_layer!())
+            .with(alert_in_dev::alert_in_dev_layer())
+            .init();
     } else {
-        None
-    };
-
-    let alert_in_dev_layer = alert_in_dev::alert_in_dev_layer();
-
-    // Build a registry subscriber with the layers we want to use.
-    registry()
-        .with(otel_tracing_layer)
-        .with(fmt_layer)
-        .with(alert_in_dev_layer)
-        .init();
+        registry()
+            .with(stderr_fmt_layer!())
+            .with(alert_in_dev::alert_in_dev_layer())
+            .init();
+    }
 
     // Used to propagate trace information in the standard W3C TraceContext format. Even if the otel
     // layer is disabled we still want to propagate trace context.

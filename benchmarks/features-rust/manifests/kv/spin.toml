@@ -1,0 +1,13 @@
+spin_manifest_version = 2
+
+[application]
+name = "feat-kv-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/kv"
+component = "feat-kv"
+
+[component.feat-kv]
+source = "../../components/target/wasm32-wasip2/release/feat_kv.wasm"
+key_value_stores = ["default"]

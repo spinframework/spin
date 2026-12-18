@@ -1,0 +1,13 @@
+spin_manifest_version = 2
+
+[application]
+name = "probe-pg-open-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/pg"
+component = "probe-pg-open"
+
+[component.probe-pg-open]
+source = "../../components/target/wasm32-wasip2/release/probe_pg_open.wasm"
+allowed_outbound_hosts = ["postgres://127.0.0.1:55432"]

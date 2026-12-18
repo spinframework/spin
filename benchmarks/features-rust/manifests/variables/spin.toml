@@ -1,0 +1,22 @@
+spin_manifest_version = 2
+
+[application]
+name = "feat-variables-bench"
+version = "0.1.0"
+
+[variables]
+app_name = { default = "spin-feature-bench" }
+region = { default = "ap-southeast-1" }
+tier = { default = "production" }
+
+[[trigger.http]]
+route = "/variables"
+component = "feat-variables"
+
+[component.feat-variables]
+source = "../../components/target/wasm32-wasip2/release/feat_variables.wasm"
+
+[component.feat-variables.variables]
+app_name = "{{ app_name }}"
+region = "{{ region }}"
+tier = "{{ tier }}"

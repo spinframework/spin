@@ -505,8 +505,10 @@ impl RequestSender {
                     self.http_clients.https.request(request).await
                 } else {
                     // For development purposes, allow configuring plaintext HTTP/2 for a specific host.
-                    let h2c_prior_knowledge_host =
-                        std::env::var("SPIN_OUTBOUND_H2C_PRIOR_KNOWLEDGE").ok();
+                    static H2C_PRIOR_KNOWLEDGE_HOST: std::sync::OnceLock<Option<String>> =
+                        std::sync::OnceLock::new();
+                    let h2c_prior_knowledge_host = H2C_PRIOR_KNOWLEDGE_HOST
+                        .get_or_init(|| std::env::var("SPIN_OUTBOUND_H2C_PRIOR_KNOWLEDGE").ok());
                     let use_h2c = h2c_prior_knowledge_host.as_deref()
                         == request.uri().authority().map(|a| a.as_str());
 
