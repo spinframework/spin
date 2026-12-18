@@ -246,9 +246,11 @@ impl<F: RuntimeFactors> HttpServer<F> {
 
     /// Serve incoming requests over the provided [`TcpListener`].
     pub async fn serve(self: Arc<Self>) -> anyhow::Result<()> {
-        // Attempt to serve with the blazingly-fast share-nothing core-module HTTP engine.
-        // Transparently falls back to Spin's standard Hyper + FactorsExecutor server for any
-        // component requiring WASIp3, WAGI, legacy Spin HTTP, mounted files, or Spin factors.
+        // Try the share-nothing per-core engine in `spin-fast-http` first. It serves the app
+        // only when every component is an eligible WASIp2 or WASIp3 HTTP component (see
+        // `try_build_fast_server`). Anything else (WAGI, legacy Spin HTTP, mounted files,
+        // component dependencies, unsupported imports) is served by the standard Hyper +
+        // FactorsExecutor server below, as is everything when `SPIN_DISABLE_FAST_HTTP` is set.
         if let Some((fast_server, scheme)) = self.try_build_fast_server()? {
             let (first_listener, actual_addr) = if self.find_free_port {
                 self.search_for_free_port_reuseport()?

@@ -24,7 +24,7 @@ applications and how to get started.
 
 ## Benchmarks
 
-This fork includes `spin-fast-http`, a share-nothing per-core `SO_REUSEPORT` HTTP engine with warm Wasmtime pooling, AOT `.cwasm` caching, Mailbox v2, standard WASIp2/WASIp3, `lean:crypto/v1`, HTTP/2 (`h2`/`h2c`), gzip compression, SSE streaming, fast-path Variables, Key-Value (WAL + pooled readers), SQLite (WAL + pooled `rusqlite`), PostgreSQL, MySQL (per-DSN `mysql_async::Pool`), Outbound Redis (shared `MultiplexedConnection`), Outbound HTTP, and concurrent Redis trigger dispatch — while preserving full `spin.toml`, Spin SDK, and SpinKube compatibility (`SPIN_DISABLE_FAST_HTTP=1` falls back to Stock Spin).
+This fork includes `spin-fast-http`, a share-nothing per-core `SO_REUSEPORT` HTTP engine with warm Wasmtime pooling, AOT `.cwasm` caching, Mailbox v2, standard WASIp2/WASIp3, `lean:crypto/v1`, HTTP/2 (`h2`/`h2c`), gzip compression, SSE streaming, fast-path Variables, Key-Value (WAL + pooled readers), SQLite (WAL + pooled `rusqlite`), PostgreSQL, MySQL (per-DSN `mysql_async::Pool`), Outbound Redis (shared `MultiplexedConnection`), Outbound HTTP, and concurrent Redis trigger dispatch. The `spin.toml` manifest, the Spin SDKs and the SpinKube deployment model are unchanged, and `SPIN_DISABLE_FAST_HTTP=1` falls back to Stock Spin. [FORK.md](./FORK.md) maps every change, lists where behaviour differs from Stock Spin, and documents each switch.
 
 All results below were measured on an 8-vCPU Linux host with **4 dedicated server vCPUs (`taskset -c 0-3`)** and **4 separate load-generator vCPUs (`taskset -c 4-7`)**, `oha -z 5s -c 64`, 100% HTTP 200.
 
