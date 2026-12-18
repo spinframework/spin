@@ -13,6 +13,7 @@ use wasmtime::{
 };
 
 use crate::extract::{AnalyzedModule, FastAbi, compile_or_load_cached};
+use crate::guard::{self, RunClock, RunGuard};
 use crate::imports::{Host, INCOMING_REQUEST, RESPONSE_OUTPARAM, SpinRouteMeta, register_imports};
 use crate::mailbox::{LaravelMailbox, LeanMailbox, write_simple_error};
 
@@ -23,7 +24,6 @@ const DEFAULT_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 // guest linear memory and globals can accumulate before recycling.
 const DEFAULT_WASIP3_MAX_REUSE_COUNT: usize = 1_024;
 const DEFAULT_MAX_REUSE_COUNT: usize = 128;
-const EPOCH_TICK: Duration = Duration::from_millis(10);
 
 /// Configuration for a single compiled fast HTTP component.
 #[derive(Clone, Debug)]
@@ -34,6 +34,8 @@ pub struct ComponentPoolConfig {
     pub max_memory_bytes: usize,
     pub max_reuse_count: usize,
     pub request_timeout: Option<Duration>,
+    /// Longest a guest may run on its worker thread without yielding; `None` for no limit.
+    pub max_run: Option<Duration>,
     pub pool_capacity: usize,
 }
 
@@ -46,6 +48,7 @@ impl Default for ComponentPoolConfig {
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
             max_reuse_count: DEFAULT_MAX_REUSE_COUNT,
             request_timeout: None,
+            max_run: guard::configured_max_run(),
             pool_capacity: 64,
         }
     }
@@ -89,19 +92,30 @@ pub struct CompiledComponent {
     pub max_memory_bytes: usize,
     pub max_reuse_count: usize,
     pub request_timeout: Option<Duration>,
-    pub epoch_enabled: bool,
+    pub max_run: Option<Duration>,
     pub pool_capacity: usize,
 }
 
 impl CompiledComponent {
     /// Compiles (or loads from AOT `.cwasm` cache) an analyzed core module.
     pub fn compile(analyzed: &AnalyzedModule, cfg: ComponentPoolConfig) -> Result<Arc<Self>> {
-        let epoch_enabled = cfg.request_timeout.is_some();
-        // Only enable Wasmtime async fibers when the module both imports poll/outbound HTTP
-        // AND is actually permitted to make outbound HTTP requests. When outbound hosts are
-        // empty, outbound HTTP is denied synchronously and we can use zero-fiber `TypedFunc::call`.
-        let effective_async = analyzed.needs_async && !cfg.allowed_outbound_hosts.is_empty();
+        let engine = Self::engine(analyzed, &cfg)?;
+        let module = compile_or_load_cached(&engine, &analyzed.core_bytes)?;
+        Self::link(engine, module, analyzed, cfg)
+    }
 
+    /// Whether calls into the guest run on Wasmtime async fibers.
+    ///
+    /// Only when the module has something to wait for: an outbound HTTP response it is
+    /// permitted to request, or a timer. Otherwise outbound HTTP is denied synchronously,
+    /// every pollable is ready, and the zero-fiber `TypedFunc::call` path cannot block the
+    /// worker thread in a host call.
+    fn runs_async(analyzed: &AnalyzedModule, cfg: &ComponentPoolConfig) -> bool {
+        analyzed.can_wait(!cfg.allowed_outbound_hosts.is_empty())
+    }
+
+    /// Builds the engine that runs `analyzed` under `cfg`.
+    fn engine(analyzed: &AnalyzedModule, cfg: &ComponentPoolConfig) -> Result<Engine> {
         let mut wcfg = Config::new();
         wcfg.cranelift_opt_level(OptLevel::Speed);
         wcfg.wasm_simd(true);
@@ -109,21 +123,34 @@ impl CompiledComponent {
         wcfg.parallel_compilation(true);
         wcfg.memory_init_cow(true);
         wcfg.debug_info(false);
-        wcfg.epoch_interruption(epoch_enabled);
+        // Always on: it is what lets `guard` stop a guest that does not return.
+        wcfg.epoch_interruption(true);
 
         let max_instances = u32::try_from(cfg.pool_capacity.max(64) * 8).unwrap_or(512);
         let mut pool = PoolingAllocationConfig::default();
         pool.total_core_instances(max_instances)
             .total_memories(max_instances)
             .total_tables(max_instances * 2)
-            .total_stacks(if effective_async { max_instances } else { 0 })
+            .total_stacks(if Self::runs_async(analyzed, cfg) {
+                max_instances
+            } else {
+                0
+            })
             .max_memory_size(cfg.max_memory_bytes)
             .linear_memory_keep_resident(2 * 1024 * 1024);
         wcfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
 
-        let engine = Engine::new(&wcfg)
-            .map_err(|e| anyhow::anyhow!("failed to build Wasmtime engine: {e}"))?;
-        let module = compile_or_load_cached(&engine, &analyzed.core_bytes, epoch_enabled)?;
+        Engine::new(&wcfg).map_err(|e| anyhow::anyhow!("failed to build Wasmtime engine: {e}"))
+    }
+
+    /// Links `module`, compiled on an engine from [`Self::engine`], to the host imports.
+    fn link(
+        engine: Engine,
+        module: Module,
+        analyzed: &AnalyzedModule,
+        cfg: ComponentPoolConfig,
+    ) -> Result<Arc<Self>> {
+        let effective_async = Self::runs_async(analyzed, &cfg);
 
         let mut linker = Linker::new(&engine);
         register_imports(
@@ -142,18 +169,7 @@ impl CompiledComponent {
             anyhow::anyhow!("core module imports are not all linked by spin-fast-http: {e}")
         })?;
 
-        if epoch_enabled {
-            let eng = engine.clone();
-            std::thread::Builder::new()
-                .name(format!("spin-fast-epoch-{}", cfg.id))
-                .spawn(move || {
-                    loop {
-                        std::thread::sleep(EPOCH_TICK);
-                        eng.increment_epoch();
-                    }
-                })
-                .ok();
-        }
+        guard::drive_epoch(&engine).context("failed to start the epoch ticker thread")?;
 
         Ok(Arc::new(Self {
             engine,
@@ -166,7 +182,7 @@ impl CompiledComponent {
             max_memory_bytes: cfg.max_memory_bytes,
             max_reuse_count: cfg.max_reuse_count,
             request_timeout: cfg.request_timeout,
-            epoch_enabled,
+            max_run: cfg.max_run,
             pool_capacity: cfg.pool_capacity,
         }))
     }
@@ -188,7 +204,15 @@ pub struct GuestInstance {
     store: Store<Host>,
     memory: Memory,
     handle: GuestHandle,
+    clock: RunClock,
     uses: usize,
+}
+
+/// Starts the limits in `guard` for a request about to run on `store`.
+#[inline]
+fn begin_request(store: &mut Store<Host>, timeout: Option<Duration>) {
+    store.set_epoch_deadline(1);
+    store.data_mut().guard.begin_request(timeout);
 }
 
 impl GuestInstance {
@@ -210,12 +234,7 @@ impl GuestInstance {
             raw_headers,
             body,
         } = req;
-        if compiled.epoch_enabled
-            && let Some(timeout) = compiled.request_timeout
-        {
-            let ticks = (timeout.as_millis() / EPOCH_TICK.as_millis()).max(1) as u64;
-            self.store.set_epoch_deadline(ticks);
-        }
+        begin_request(&mut self.store, compiled.request_timeout);
 
         self.uses += 1;
 
@@ -343,9 +362,13 @@ impl WorkerPool {
             limits,
             compiled.env.clone(),
             Arc::clone(&compiled.allowed_outbound_hosts),
+            RunGuard::new(compiled.max_run),
+            compiled.max_memory_bytes,
         );
+        let clock = host.guard.clock();
         let mut store = Store::new(&compiled.engine, host);
         store.limiter(|h| &mut h.limits);
+        guard::install(&mut store, |host| &host.guard);
 
         let instance: Instance = if compiled.needs_async {
             compiled
@@ -400,6 +423,7 @@ impl WorkerPool {
             store,
             memory,
             handle,
+            clock,
             uses: 0,
         })
     }
@@ -430,12 +454,7 @@ pub async fn execute_request(
         raw_headers,
         body,
     } = req;
-    if compiled.epoch_enabled
-        && let Some(timeout) = compiled.request_timeout
-    {
-        let ticks = (timeout.as_millis() / EPOCH_TICK.as_millis()).max(1) as u64;
-        inst.store.set_epoch_deadline(ticks);
-    }
+    begin_request(&mut inst.store, compiled.request_timeout);
 
     inst.uses += 1;
 
@@ -477,7 +496,7 @@ pub async fn execute_request(
                 inst.store.data_mut().reset_for_placed_request();
             }
 
-            let call_res = call_wasi_handler(compiled, &mut inst.store, handle).await;
+            let call_res = call_wasi_handler(compiled, &mut inst.store, &inst.clock, handle).await;
             if let Err(err) = call_res {
                 tracing::error!(?err, "spin-fast-http: lean:mailbox guest error");
                 write_simple_error(out, 500, b"Internal Server Error");
@@ -506,7 +525,7 @@ pub async fn execute_request(
                 .data_mut()
                 .reset_for_request(method, target, raw_headers, body, meta);
 
-            let call_res = call_wasi_handler(compiled, &mut inst.store, handle).await;
+            let call_res = call_wasi_handler(compiled, &mut inst.store, &inst.clock, handle).await;
             if let Err(err) = call_res {
                 tracing::error!(?err, "spin-fast-http: direct wasi:http guest error");
                 write_simple_error(out, 500, b"Internal Server Error");
@@ -527,6 +546,7 @@ pub async fn execute_request(
 async fn call_wasi_handler(
     compiled: &CompiledComponent,
     store: &mut Store<Host>,
+    clock: &RunClock,
     handle: &TypedFunc<(u32, u32), ()>,
 ) -> Result<()> {
     if !compiled.needs_async {
@@ -546,6 +566,8 @@ async fn call_wasi_handler(
         return res.map_err(anyhow::Error::from);
     }
 
+    // From here the guest runs in slices, between awaits; each one gets a fresh run limit.
+    let fut = clock.track(fut);
     if let Some(timeout) = compiled.request_timeout {
         match tokio::time::timeout(timeout, fut).await {
             Ok(res) => res.map_err(anyhow::Error::from),
@@ -553,5 +575,126 @@ async fn call_wasi_handler(
         }
     } else {
         fut.await.map_err(anyhow::Error::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    const HANDLE: &str = r#"(memory (export "memory") 1)
+        (func (export "wasi:http/incoming-handler@0.2.3#handle") (param i32 i32)"#;
+    const POLL: &str = r#"(import "wasi:io/poll@0.2.3" "[method]pollable.block" (func $block (param i32)))
+        (import "wasi:clocks/monotonic-clock@0.2.3" "subscribe-duration"
+          (func $after (param i64) (result i32)))"#;
+
+    fn compile(module: &str, max_run: Duration) -> Arc<CompiledComponent> {
+        let analyzed = crate::extract::analyze_wasm(&wat::parse_str(module).unwrap())
+            .unwrap()
+            .expect("module is eligible for the fast engine");
+        let cfg = ComponentPoolConfig {
+            max_run: Some(max_run),
+            ..ComponentPoolConfig::default()
+        };
+        let engine = CompiledComponent::engine(&analyzed, &cfg).unwrap();
+        let module = Module::new(&engine, &analyzed.core_bytes).unwrap();
+        CompiledComponent::link(engine, module, &analyzed, cfg).unwrap()
+    }
+
+    fn request() -> RequestSlice<'static> {
+        RequestSlice {
+            method: b"GET",
+            target: b"/",
+            raw_headers: b"",
+            body: b"",
+        }
+    }
+
+    fn serve_sync(compiled: &CompiledComponent, inst: &mut GuestInstance) -> (u16, bool) {
+        assert!(!compiled.needs_async);
+        inst.execute_sync(
+            compiled,
+            request(),
+            &SpinRouteMeta::default(),
+            "127.0.0.1:1".parse().unwrap(),
+            false,
+            &mut Vec::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_guest_that_never_returns_fails_its_request_and_is_discarded() {
+        let compiled = compile(
+            &format!("(module {HANDLE} (loop (br 0))))"),
+            Duration::from_millis(50),
+        );
+        let mut inst = WorkerPool::instantiate_from(&compiled).await.unwrap();
+
+        let started = Instant::now();
+        assert_eq!(serve_sync(&compiled, &mut inst), (500, false));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn an_instance_that_sat_idle_past_the_run_limit_still_serves() {
+        let compiled = compile(&format!("(module {HANDLE}))"), Duration::from_millis(50));
+        let mut inst = WorkerPool::instantiate_from(&compiled).await.unwrap();
+
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(80));
+            assert_eq!(serve_sync(&compiled, &mut inst), (200, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_guest_on_the_fiber_path_that_never_returns_fails_its_request() {
+        let compiled = compile(
+            &format!("(module {POLL} {HANDLE} (loop (br 0))))"),
+            Duration::from_millis(50),
+        );
+        assert!(compiled.needs_async);
+        let mut inst = WorkerPool::instantiate_from(&compiled).await.unwrap();
+
+        let served = execute_request(
+            &compiled,
+            &mut inst,
+            request(),
+            SpinRouteMeta::default(),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(served, (500, false));
+    }
+
+    /// A guest that sleeps does so on a fiber: the worker thread stays free for other work,
+    /// and the wait does not count towards the run limit.
+    #[tokio::test]
+    async fn a_sleeping_guest_does_not_hold_the_worker_thread() {
+        let compiled = compile(
+            &format!("(module {POLL} {HANDLE} (call $block (call $after (i64.const 300000000)))))"),
+            Duration::from_millis(50),
+        );
+        let mut inst = WorkerPool::instantiate_from(&compiled).await.unwrap();
+
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let (served, other_work_done_after) = tokio::join!(
+            execute_request(
+                &compiled,
+                &mut inst,
+                request(),
+                SpinRouteMeta::default(),
+                &mut out,
+            ),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                started.elapsed()
+            },
+        );
+
+        assert_eq!(served, (200, true));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(other_work_done_after < Duration::from_millis(250));
     }
 }

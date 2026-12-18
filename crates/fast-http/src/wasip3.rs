@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Poll, Waker};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
@@ -31,6 +32,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::p3::bindings::{Service, ServicePre};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpCtxView, WasiHttpView};
 
+use crate::guard::{self, RunGuard};
 use crate::imports::{SpinRouteMeta, is_spin_synthetic_header};
 use crate::mailbox::{push_status_line, push_u64_decimal};
 use crate::pool::{ComponentPoolConfig, RequestSlice};
@@ -70,7 +72,12 @@ pub struct P3Host {
     outbound_mysql: Option<spin_factor_outbound_mysql::InstanceState>,
     outbound_redis: Option<spin_factor_outbound_redis::InstanceState>,
     outbound_http: Option<spin_factor_outbound_http::InstanceState>,
+    guard: RunGuard,
 }
+
+/// Largest response body collected before it is sent. A larger one is streamed instead, so
+/// what a response holds in host memory does not grow with what the guest writes.
+const MAX_BUFFERED_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 impl P3Host {
     fn new(
@@ -79,6 +86,7 @@ impl P3Host {
         component_id: &str,
         worker_outbound_http: Option<&spin_factor_outbound_http::AppState>,
         worker_outbound_redis: Option<&spin_factor_outbound_redis::AppState>,
+        max_run: Option<Duration>,
     ) -> Self {
         let mut builder = WasiCtxBuilder::new();
         for (k, v) in env {
@@ -181,6 +189,7 @@ impl P3Host {
             outbound_mysql,
             outbound_redis,
             outbound_http,
+            guard: RunGuard::new(max_run),
         }
     }
 }
@@ -215,7 +224,17 @@ pub struct WasiP3Compiled {
     pub factors: FastFactorStates,
     pub max_reuse_count: usize,
     pub pool_capacity: usize,
-    pub request_timeout: Option<std::time::Duration>,
+    pub request_timeout: Option<Duration>,
+    pub max_run: Option<Duration>,
+}
+
+/// One step of a streamed response body.
+///
+/// The body is complete only once `End` arrives: a channel that closes without it means the
+/// guest's body failed part-way, and the client must not be told the response is whole.
+pub enum BodyEvent {
+    Data(Bytes),
+    End,
 }
 
 enum P3Body {
@@ -250,6 +269,14 @@ impl P3Body {
             Self::Multi(v) => v.as_slice(),
         }
     }
+
+    fn into_bytes(self) -> Bytes {
+        match self {
+            Self::Empty => Bytes::new(),
+            Self::Single(b) => b,
+            Self::Multi(v) => Bytes::from(v),
+        }
+    }
 }
 
 enum P3Outcome {
@@ -257,7 +284,7 @@ enum P3Outcome {
     Streaming {
         status: u16,
         headers: HeaderMap,
-        rx: mpsc::Receiver<Bytes>,
+        rx: mpsc::Receiver<BodyEvent>,
     },
 }
 
@@ -267,7 +294,7 @@ pub enum P3ExecResult {
     Streaming {
         status: u16,
         headers: Vec<(String, Vec<u8>)>,
-        rx: mpsc::Receiver<Bytes>,
+        rx: mpsc::Receiver<BodyEvent>,
     },
 }
 
@@ -413,8 +440,12 @@ impl P3WorkerPool {
                 &compiled.component_id,
                 worker_outbound_http,
                 worker_outbound_redis,
+                compiled.max_run,
             ),
         );
+        guard::install(&mut store, |host| &host.guard);
+        let clock = store.data().guard.clock();
+        let request_timeout = compiled.request_timeout;
         let service = compiled
             .pre
             .instantiate_async(&mut store)
@@ -430,8 +461,8 @@ impl P3WorkerPool {
             const CONCURRENT_BATCH: usize = 4096;
             loop {
                 let mut batch_complete = false;
-                let run_res = store
-                    .run_concurrent(async |accessor| {
+                let run_res = {
+                    let run = std::pin::pin!(store.run_concurrent(async |accessor| {
                         for _ in 0..CONCURRENT_BATCH {
                             let item = poll_fn(|cx| {
                                 let mut s = actor_slot.borrow_mut();
@@ -465,6 +496,7 @@ impl P3WorkerPool {
                                 path_and_query,
                                 headers,
                                 body,
+                                request_timeout,
                                 &actor_slot,
                             )
                             .await;
@@ -473,8 +505,9 @@ impl P3WorkerPool {
                             }
                         }
                         batch_complete = true;
-                    })
-                    .await;
+                    }));
+                    clock.track(run).await
+                };
                 if !batch_complete || run_res.is_err() {
                     let mut s = actor_slot.borrow_mut();
                     s.closed = true;
@@ -525,9 +558,11 @@ async fn handle_one_p3(
     path_and_query: Option<PathAndQuery>,
     headers: HeaderMap,
     body: Bytes,
+    request_timeout: Option<Duration>,
     slot: &Rc<RefCell<LocalSlot>>,
 ) -> bool {
     let p3_req = accessor.with(|mut store| {
+        store.data_mut().guard.begin_request(request_timeout);
         let field_map =
             wasmtime_wasi_http::FieldMap::new_immutable(store.data_mut().http().hooks, headers);
         if body.is_empty() {
@@ -578,65 +613,80 @@ async fn handle_one_p3(
             }
         };
     let (parts, mut resp_body) = http_resp.into_parts();
-    if is_streaming_response(&parts.headers) {
-        // Bounded channel applies backpressure to slow SSE readers, and `closed()` wakes
-        // immediately if a subscriber disconnects while the stream is idle.
-        let (chunk_tx, chunk_rx) = mpsc::channel::<Bytes>(16);
-        if !slot.borrow_mut().send_reply(Ok(P3Outcome::Streaming {
-            status: parts.status.as_u16(),
-            headers: parts.headers,
-            rx: chunk_rx,
-        })) {
-            return false;
-        }
+
+    // Collect the body so it can be sent with a content-length, unless the guest asked for a
+    // stream or the body turns out to be too large to hold.
+    let mut buffered = P3Body::Empty;
+    if !is_streaming_response(&parts.headers) {
+        let mut len = 0usize;
         loop {
-            let next_frame = tokio::select! {
-                biased;
-                _ = chunk_tx.closed() => break,
-                frame = resp_body.frame() => frame,
-            };
-            let Some(frame) = next_frame else {
-                break;
-            };
-            match frame {
-                Ok(frame) => {
-                    if let Ok(data) = frame.into_data()
-                        && !data.is_empty()
-                        && chunk_tx.send(data).await.is_err()
-                    {
+            match resp_body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        len = len.saturating_add(data.len());
+                        buffered.push(data);
+                    }
+                    if len > MAX_BUFFERED_RESPONSE_BYTES {
                         break;
                     }
                 }
-                Err(e) => {
-                    tracing::debug!(?e, "wasip3 streaming body frame error");
+                Some(Err(e)) => {
+                    slot.borrow_mut()
+                        .send_reply(Err(anyhow!("wasip3 body frame: {e:?}")));
                     return true;
                 }
-            }
-        }
-        return false;
-    }
-
-    let mut p3_body = P3Body::Empty;
-    while let Some(frame) = resp_body.frame().await {
-        match frame {
-            Ok(frame) => {
-                if let Ok(data) = frame.into_data() {
-                    p3_body.push(data);
+                None => {
+                    slot.borrow_mut().send_reply(Ok(P3Outcome::Buffered(
+                        parts.status.as_u16(),
+                        parts.headers,
+                        buffered,
+                    )));
+                    return false;
                 }
             }
-            Err(e) => {
-                slot.borrow_mut()
-                    .send_reply(Err(anyhow!("wasip3 body frame: {e:?}")));
+        }
+    }
+
+    // Bounded channel applies backpressure to slow readers, and `closed()` wakes immediately
+    // if the client disconnects while the stream is idle.
+    let (chunk_tx, chunk_rx) = mpsc::channel::<BodyEvent>(16);
+    if !slot.borrow_mut().send_reply(Ok(P3Outcome::Streaming {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        rx: chunk_rx,
+    })) {
+        return false;
+    }
+    let buffered = buffered.into_bytes();
+    if !buffered.is_empty() && chunk_tx.send(BodyEvent::Data(buffered)).await.is_err() {
+        return false;
+    }
+    loop {
+        let next_frame = tokio::select! {
+            biased;
+            _ = chunk_tx.closed() => return false,
+            frame = resp_body.frame() => frame,
+        };
+        match next_frame {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data()
+                    && !data.is_empty()
+                    && chunk_tx.send(BodyEvent::Data(data)).await.is_err()
+                {
+                    return false;
+                }
+            }
+            Some(Err(e)) => {
+                // Dropping the sender without `End` tells the writer the body is incomplete.
+                tracing::debug!(?e, "wasip3 streaming body frame error");
                 return true;
+            }
+            None => {
+                let _ = chunk_tx.send(BodyEvent::End).await;
+                return false;
             }
         }
     }
-    slot.borrow_mut().send_reply(Ok(P3Outcome::Buffered(
-        parts.status.as_u16(),
-        parts.headers,
-        p3_body,
-    )));
-    false
 }
 
 pub fn compile_wasip3(wasm_bytes: &[u8], cfg: ComponentPoolConfig) -> Result<Arc<WasiP3Compiled>> {
@@ -672,6 +722,8 @@ pub fn compile_wasip3_with_factors(
     wcfg.parallel_compilation(true);
     wcfg.memory_init_cow(true);
     wcfg.debug_info(false);
+    // Always on: it is what lets `guard` stop a guest that does not return.
+    wcfg.epoch_interruption(true);
 
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -688,6 +740,8 @@ pub fn compile_wasip3_with_factors(
     wcfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
 
     let engine = Engine::new(&wcfg).map_err(|e| anyhow!("wasip3 engine creation failed: {e:?}"))?;
+    guard::drive_epoch(&engine)
+        .map_err(|e| anyhow!("failed to start the epoch ticker thread: {e}"))?;
     let cache_dir = default_p3_cache_dir();
     let component = load_or_compile_p3_component(&engine, wasm_bytes, cache_dir.as_ref())?;
 
@@ -915,6 +969,7 @@ pub fn compile_wasip3_with_factors(
         max_reuse_count: cfg.max_reuse_count,
         pool_capacity: cfg.pool_capacity,
         request_timeout: cfg.request_timeout,
+        max_run: cfg.max_run,
     }))
 }
 
@@ -935,7 +990,7 @@ fn load_or_compile_p3_component(
 ) -> Result<Component> {
     if let Some(dir) = cache_dir {
         let mut h = Sha256::new();
-        h.update(b"spin-fast-http-p3-aot-v1:");
+        h.update(b"spin-fast-http-p3-aot-v2:");
         h.update(wasm_bytes);
         let key = format!("{:x}.cwasm", h.finalize());
         let path = dir.join(key);

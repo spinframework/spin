@@ -16,6 +16,7 @@ use wasmtime::{Caller, Linker, Memory, Result, StoreLimits, TypedFunc};
 
 use crate::crypto;
 use crate::extract::strip_wasi_p2_version;
+use crate::guard::RunGuard;
 use crate::rng::{MAX_RANDOM_BYTES, WorkerRng};
 
 pub const INCOMING_REQUEST: u32 = 1;
@@ -228,6 +229,12 @@ pub struct Host {
     pub resp_set: bool,
     pub resp_finished: bool,
 
+    /// Limits on how long the guest may hold the worker thread.
+    pub guard: RunGuard,
+    /// Most bytes the guest may queue in one body. Bodies are held in host memory until the
+    /// guest returns, so without a limit a guest could grow them past its own memory limit.
+    max_body_bytes: usize,
+
     rng: WorkerRng,
     table: Table,
 }
@@ -237,6 +244,8 @@ impl Host {
         limits: StoreLimits,
         env: Vec<(String, String)>,
         allowed_outbound_hosts: Arc<Vec<String>>,
+        guard: RunGuard,
+        max_body_bytes: usize,
     ) -> Self {
         Self {
             memory: None,
@@ -259,6 +268,8 @@ impl Host {
             resp_body: Vec::with_capacity(4096),
             resp_set: false,
             resp_finished: false,
+            guard,
+            max_body_bytes,
             rng: WorkerRng::new_unseeded(),
             table: Table::new(),
         }
@@ -770,7 +781,7 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
                 .ok_or_else(|| wasmtime::format_err!("fields.from-list: list length overflows"))?;
             let raw = mem_read_vec(&c, ptr, byte_len)?;
             let mut pairs = Vec::with_capacity(raw.len() / 16);
-            for entry in raw.chunks_exact(16) {
+            for entry in raw.as_chunks::<16>().0 {
                 let word = |i: usize| u32::from_le_bytes(entry[i..i + 4].try_into().unwrap());
                 let key =
                     String::from_utf8_lossy(&mem_read_vec(&c, word(0), word(4))?).into_owned();
@@ -863,7 +874,7 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
                 .ok_or_else(|| wasmtime::format_err!("fields.set: value list length overflows"))?;
             let raw = mem_read_vec(&c, vp, byte_len)?;
             let mut vals = Vec::with_capacity(raw.len() / 8);
-            for entry in raw.chunks_exact(8) {
+            for entry in raw.as_chunks::<8>().0 {
                 let p = u32::from_le_bytes(entry[..4].try_into().unwrap());
                 let l = u32::from_le_bytes(entry[4..].try_into().unwrap());
                 vals.push(mem_read_vec(&c, p, l)?);
@@ -1642,7 +1653,7 @@ fn register_io_streams(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
         "[method]output-stream.write",
         |mut c: Caller<'_, Host>, h: u32, p: u32, l: u32, ret: u32| -> Result<()> {
             let bytes = mem_read_vec(&c, p, l)?;
-            write_output_stream(&mut c, h, &bytes);
+            write_output_stream(&mut c, h, &bytes)?;
             mem_write_u8(&mut c, ret, 0)
         },
     )?;
@@ -1651,7 +1662,7 @@ fn register_io_streams(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
         "[method]output-stream.blocking-write-and-flush",
         |mut c: Caller<'_, Host>, h: u32, p: u32, l: u32, ret: u32| -> Result<()> {
             let bytes = mem_read_vec(&c, p, l)?;
-            write_output_stream(&mut c, h, &bytes);
+            write_output_stream(&mut c, h, &bytes)?;
             mem_write_u8(&mut c, ret, 0)
         },
     )?;
@@ -1739,16 +1750,30 @@ fn register_io_streams(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
     Ok(())
 }
 
-fn write_output_stream(c: &mut Caller<'_, Host>, h: u32, bytes: &[u8]) {
+fn write_output_stream(c: &mut Caller<'_, Host>, h: u32, bytes: &[u8]) -> Result<()> {
+    let max = c.data().max_body_bytes;
     if h == RESPONSE_BODY_STREAM {
-        c.data_mut().resp_body.extend_from_slice(bytes);
+        append_within(&mut c.data_mut().resp_body, bytes, max)?;
     } else if h == STDERR {
         let _ = std::io::stderr().write_all(bytes);
     } else if h == STDOUT {
         let _ = std::io::stdout().write_all(bytes);
     } else if let Some(Resource::OutgoingRequest { body, .. }) = c.data_mut().table.get_mut(h) {
-        body.extend_from_slice(bytes);
+        append_within(body, bytes, max)?;
     }
+    Ok(())
+}
+
+/// Appends `bytes` to a body held in host memory, failing the guest call once the body would
+/// exceed `max` bytes.
+fn append_within(body: &mut Vec<u8>, bytes: &[u8], max: usize) -> Result<()> {
+    if body.len().saturating_add(bytes.len()) > max {
+        return Err(wasmtime::format_err!(
+            "body exceeds {max} bytes: the fast engine holds WASIp2 bodies in memory until the guest returns"
+        ));
+    }
+    body.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn read_input_stream(c: &mut Caller<'_, Host>, h: u32, max_len: usize) -> Option<Vec<u8>> {
@@ -1916,53 +1941,25 @@ fn register_io_poll(linker: &mut Linker<Host>, m: &str, needs_async: bool) -> Re
             },
         )?;
     } else {
+        // The zero-fiber path never waits. It is only chosen for a module that has nothing
+        // to wait for (see `CompiledComponent::compile`): it cannot create a timer and its
+        // outbound requests are denied, so every pollable it can hold is ready.
         linker.func_wrap(
             m,
             "[method]pollable.block",
-            |c: Caller<'_, Host>, h: u32| {
-                if let Some(Resource::PollableTimer(deadline)) = c.data().table.get(h) {
-                    let now = Instant::now();
-                    if *deadline > now {
-                        std::thread::sleep((*deadline - now).min(Duration::from_secs(30)));
-                    }
-                }
-            },
+            |_c: Caller<'_, Host>, _h: u32| {},
         )?;
         linker.func_wrap(
             m,
             "poll",
             |mut c: Caller<'_, Host>, ptr: u32, len: u32, ret: u32| -> Result<()> {
-                let raw = mem_read_vec(&c, ptr, len.saturating_mul(4))?;
-                let mut earliest: Option<Instant> = None;
-                let mut ready: Vec<u32> = Vec::new();
-                let now = Instant::now();
-                for (i, ch) in raw.as_chunks::<4>().0.iter().enumerate() {
-                    let h = u32::from_le_bytes(*ch);
-                    match c.data().table.get(h) {
-                        Some(Resource::PollableTimer(d)) if *d > now => {
-                            earliest = Some(match earliest {
-                                Some(e) => e.min(*d),
-                                None => *d,
-                            });
-                        }
-                        _ => ready.push(i as u32),
-                    }
-                }
-                if ready.is_empty()
-                    && let Some(d) = earliest
-                {
-                    let now2 = Instant::now();
-                    if d > now2 {
-                        std::thread::sleep((d - now2).min(Duration::from_secs(30)));
-                    }
-                    ready.push(0);
-                }
-                let out_ptr = guest_alloc_sync(&mut c, (ready.len() as u32) * 4, 4)?;
-                for (j, idx) in ready.iter().enumerate() {
-                    mem_write_u32(&mut c, out_ptr + (j as u32) * 4, *idx)?;
+                let count = (mem_read_vec(&c, ptr, len.saturating_mul(4))?.len() / 4) as u32;
+                let out_ptr = guest_alloc_sync(&mut c, count * 4, 4)?;
+                for i in 0..count {
+                    mem_write_u32(&mut c, out_ptr + i * 4, i)?;
                 }
                 mem_write_u32(&mut c, ret, out_ptr)?;
-                mem_write_u32(&mut c, ret + 4, ready.len() as u32)
+                mem_write_u32(&mut c, ret + 4, count)
             },
         )?;
     }
@@ -2461,4 +2458,18 @@ fn register_wasip1(linker: &mut Linker<Host>) -> Result<()> {
         wasmtime::bail!("guest proc_exit({code})")
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_body_cannot_grow_past_its_limit() {
+        let mut body = Vec::new();
+        append_within(&mut body, b"12345", 8).unwrap();
+        append_within(&mut body, b"678", 8).unwrap();
+        assert!(append_within(&mut body, b"9", 8).is_err());
+        assert_eq!(body, b"12345678");
+    }
 }

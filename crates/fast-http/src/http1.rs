@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bytes::Bytes;
 use socket2::{Domain, Protocol, Socket, Type};
 use spin_http_routes::{Router, TriggerLookupKey};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -24,7 +23,7 @@ use crate::h2;
 use crate::imports::{SpinRouteMeta, reason};
 use crate::mailbox::{is_token, push_status_line, write_simple_error};
 use crate::pool::{CompiledComponent, GuestInstance, RequestSlice, WorkerPool, execute_request};
-use crate::wasip3::{P3ExecResult, P3WorkerPool, WasiP3Compiled, execute_wasip3};
+use crate::wasip3::{BodyEvent, P3ExecResult, P3WorkerPool, WasiP3Compiled, execute_wasip3};
 
 /// Result of dispatching one HTTP request: either buffered in `wbuf` or streaming chunks.
 pub(crate) enum DispatchOutcome {
@@ -32,7 +31,7 @@ pub(crate) enum DispatchOutcome {
     Streaming {
         status: u16,
         headers: Vec<(String, Vec<u8>)>,
-        rx: mpsc::Receiver<Bytes>,
+        rx: mpsc::Receiver<BodyEvent>,
     },
 }
 
@@ -927,11 +926,15 @@ async fn read_chunked<S: AsyncRead + Unpin>(
 }
 
 /// Streams an HTTP/1.1 `Transfer-Encoding: chunked` response incrementally as chunks arrive.
+///
+/// Returns `Err` when the connection must be closed: the client went away, or the body ended
+/// without [`BodyEvent::End`]. Leaving out the terminating chunk is the only way to tell an
+/// HTTP/1.1 client that a response it already started reading is incomplete.
 async fn write_streaming_http1<S: AsyncWrite + Unpin>(
     stream: &mut S,
     status: u16,
     headers: &[(String, Vec<u8>)],
-    mut rx: mpsc::Receiver<Bytes>,
+    mut rx: mpsc::Receiver<BodyEvent>,
     wbuf: &mut Vec<u8>,
 ) -> Result<(), ()> {
     wbuf.clear();
@@ -949,10 +952,13 @@ async fn write_streaming_http1<S: AsyncWrite + Unpin>(
     stream.write_all(wbuf).await.map_err(|_| ())?;
     stream.flush().await.map_err(|_| ())?;
 
-    while let Some(chunk) = rx.recv().await {
-        if chunk.is_empty() {
-            continue;
-        }
+    loop {
+        let chunk = match rx.recv().await {
+            Some(BodyEvent::Data(chunk)) if chunk.is_empty() => continue,
+            Some(BodyEvent::Data(chunk)) => chunk,
+            Some(BodyEvent::End) => break,
+            None => return Err(()),
+        };
         wbuf.clear();
         let _ = write!(wbuf, "{:x}\r\n", chunk.len());
         wbuf.extend_from_slice(&chunk);
@@ -1311,6 +1317,7 @@ async fn dispatch_http_request_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     fn status(buf: &[u8]) -> Option<u16> {
         parse_head(buf).err()
@@ -1454,5 +1461,29 @@ mod tests {
         assert_eq!(decode(b"+5\r\nhello\r\n0\r\n\r\n").await, Err(400));
         assert_eq!(decode(b" 5\r\nhello\r\n0\r\n\r\n").await, Err(400));
         assert_eq!(decode(b"\r\nhello\r\n0\r\n\r\n").await, Err(400));
+    }
+
+    #[tokio::test]
+    async fn a_streamed_body_is_terminated_only_when_it_completes() {
+        async fn stream(events: Vec<BodyEvent>) -> (Result<(), ()>, Vec<u8>) {
+            let (tx, rx) = mpsc::channel(8);
+            for event in events {
+                tx.send(event).await.ok().unwrap();
+            }
+            drop(tx);
+            let mut wire = Vec::new();
+            let res = write_streaming_http1(&mut wire, 200, &[], rx, &mut Vec::new()).await;
+            (res, wire)
+        }
+        let hello = || BodyEvent::Data(Bytes::from_static(b"hello"));
+
+        let (res, wire) = stream(vec![hello(), BodyEvent::End]).await;
+        assert!(res.is_ok());
+        assert!(wire.ends_with(b"5\r\nhello\r\n0\r\n\r\n"));
+
+        // The producer went away without finishing: no terminating chunk, connection closed.
+        let (res, wire) = stream(vec![hello()]).await;
+        assert!(res.is_err());
+        assert!(wire.ends_with(b"5\r\nhello\r\n"));
     }
 }

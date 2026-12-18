@@ -10,6 +10,7 @@
 mod compress;
 mod crypto;
 pub mod extract;
+mod guard;
 mod h2;
 pub mod http1;
 pub mod imports;

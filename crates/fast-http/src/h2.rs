@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 
 use crate::http1::{DispatchOutcome, WorkerState, dispatch_http_request_outcome};
 use crate::pool::RequestSlice;
+use crate::wasip3::BodyEvent;
 
 /// 24-byte HTTP/2 client connection preface (RFC 9113 §3.4).
 pub(crate) const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -139,12 +140,12 @@ where
 /// HTTP/2 response body supporting both zero-overhead buffered responses and incremental streaming.
 pub(crate) enum H2Body {
     Buffered(Option<Bytes>),
-    Streaming(mpsc::Receiver<Bytes>),
+    Streaming(mpsc::Receiver<BodyEvent>),
 }
 
 impl Body for H2Body {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = std::io::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -156,8 +157,15 @@ impl Body for H2Body {
                 _ => Poll::Ready(None),
             },
             H2Body::Streaming(rx) => match rx.poll_recv(cx) {
-                Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
-                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Ready(Some(BodyEvent::Data(chunk))) => {
+                    Poll::Ready(Some(Ok(Frame::data(chunk))))
+                }
+                Poll::Ready(Some(BodyEvent::End)) => Poll::Ready(None),
+                // The body failed part-way: an error here resets the stream instead of
+                // ending it cleanly.
+                Poll::Ready(None) => Poll::Ready(Some(Err(std::io::Error::other(
+                    "response body ended before it was complete",
+                )))),
                 Poll::Pending => Poll::Pending,
             },
         }

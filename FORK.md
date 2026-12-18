@@ -40,9 +40,9 @@ git diff upstream/main...main --stat
 Read this before relying on the fast paths. Each item is a deliberate trade for throughput.
 
 - **Instances are reused between requests.** On the fast engine a WASIp2 instance serves up to 128 requests and a WASIp3 instance up to 1,024, so guest memory and globals persist across requests from different clients. `--max-instance-reuse-count` overrides both.
-- **One runtime per core.** A guest that never yields holds its core's connections until it returns. No execution deadline is set unless one is configured.
+- **One runtime per core.** While a guest runs, nothing else on its core does. A guest that runs for more than 30 seconds without returning or awaiting is stopped and its request fails with 500 (`SPIN_FAST_MAX_RUN_SECS`); stock Spin sets no such limit. Time spent awaiting does not count. A WASIp2 guest that can wait on a timer or an outbound request runs on a fiber, so waiting does not hold the core.
 - **Own HTTP/1.1 parser.** Requests are limited to 64 KiB of headers and 16 MiB of body, and the body is buffered before the guest runs. Malformed framing is rejected with 400 rather than repaired.
-- **Responses are buffered** unless the content type is `text/event-stream`.
+- **Responses are buffered.** A WASIp2 response is held in memory until the guest returns, and a body larger than the guest's memory limit (128 MiB) fails the request. A WASIp3 response is streamed if its content type is `text/event-stream` or its body passes 4 MiB; the instance that produced a streamed response is not reused. A streamed body that fails part-way closes the connection (HTTP/1.1) or resets the stream (HTTP/2) instead of ending normally.
 - **No OpenTelemetry request spans or trace-context propagation** on the fast engine.
 - **Redis trigger ordering.** Messages on a channel are handled concurrently (default: four per core, clamped to 16–64), so handlers no longer run in publish order.
 - **SQLite and key-value files are converted to WAL** on first open, with `synchronous=NORMAL` and a 256 MiB memory map. Back up the `-wal` file together with the database.
@@ -58,6 +58,7 @@ All are environment variables read by `spin up`.
 |---|---|---|
 | `SPIN_DISABLE_FAST_HTTP` | unset | When set (any value), always use the standard HTTP server. |
 | `SPIN_FAST_THREADS` | available cores | Number of fast-engine worker threads. |
+| `SPIN_FAST_MAX_RUN_SECS` | 30 | Longest a guest may run on its worker thread without returning or awaiting. `0` removes the limit. |
 | `SPIN_FAST_HTTP_COMPRESS` | off | `1` enables gzip for buffered responses. |
 | `SPIN_FAST_NO_AOT_CACHE` | unset | When set, do not cache compiled WASIp2 modules on disk. |
 | `SPIN_FAST_AOT_CACHE_DIR` | `$XDG_CACHE_HOME/spin-fast-aot` | Where compiled WASIp2 modules are cached. |
@@ -71,7 +72,7 @@ All are environment variables read by `spin up`.
 ## Suggested reading order
 
 1. `crates/trigger-http/src/server.rs`: the gate, and what is handed to the engine.
-2. `crates/fast-http/src/lib.rs`, then `http1.rs` (accept loop, parser, dispatch) and `pool.rs` (instance reuse).
+2. `crates/fast-http/src/lib.rs`, then `http1.rs` (accept loop, parser, dispatch), `pool.rs` (instance reuse) and `guard.rs` (how a guest that does not return is stopped).
 3. `crates/fast-http/src/imports.rs`: the WASIp2 host imports. This is the code that stands in for `wasmtime-wasi` and `wasmtime-wasi-http` on the WASIp2 path, so it deserves the closest read.
 4. `crates/fast-http/src/wasip3.rs`: the WASIp3 path, which reuses the factors.
 5. The factor and trigger crates, one at a time. Each is independent of the fast engine and can be reviewed, or proposed upstream, on its own.

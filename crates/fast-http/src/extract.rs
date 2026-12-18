@@ -35,6 +35,18 @@ pub struct AnalyzedModule {
     /// Whether the module imports `wasi:io/poll` or `wasi:http/outgoing-handler`
     /// (requiring async Wasmtime calls for blocking poll/outbound HTTP).
     pub needs_async: bool,
+    /// Whether the module imports `wasi:clocks/monotonic-clock` `subscribe-*`, i.e. can
+    /// create a pollable that is not ready yet.
+    pub creates_timers: bool,
+}
+
+impl AnalyzedModule {
+    /// Whether a call into the guest can end up waiting on the host, and so has to run on a
+    /// fiber: the guest polls, and it holds something that may not be ready yet (the response
+    /// to an outbound request it is allowed to make, or a timer).
+    pub(crate) fn can_wait(&self, outbound_allowed: bool) -> bool {
+        self.needs_async && (outbound_allowed || self.creates_timers)
+    }
 }
 
 /// Checks whether a raw `.wasm` (component or core module) is eligible for `spin-fast-http`.
@@ -49,6 +61,7 @@ pub fn analyze_wasm(raw: &[u8]) -> Result<Option<AnalyzedModule>> {
     };
 
     let mut import_modules = BTreeSet::new();
+    let mut creates_timers = false;
     let mut has_lean_mailbox = false;
     let mut has_laravel_ptr = false;
     let mut has_laravel_handle = false;
@@ -69,6 +82,9 @@ pub fn analyze_wasm(raw: &[u8]) -> Result<Option<AnalyzedModule>> {
                         );
                         return Ok(None);
                     }
+                    creates_timers |= strip_wasi_p2_version(import.module)
+                        == Some("wasi:clocks/monotonic-clock")
+                        && matches!(import.name, "subscribe-instant" | "subscribe-duration");
                     import_modules.insert(import.module.to_owned());
                 }
             }
@@ -102,7 +118,16 @@ pub fn analyze_wasm(raw: &[u8]) -> Result<Option<AnalyzedModule>> {
         return Ok(None);
     }
 
+    let imports_poll = import_modules
+        .iter()
+        .any(|m| m.starts_with("wasi:io/poll@0.2."));
+
     let abi = if has_laravel_ptr && has_laravel_handle {
+        // This ABI is only ever called synchronously, so a guest that can wait on a timer
+        // would have to sleep on the worker thread.
+        if creates_timers && imports_poll {
+            return Ok(None);
+        }
         FastAbi::LaravelMailbox
     } else if has_lean_mailbox {
         let Some(handle_export) = wasi_http_handle_export else {
@@ -127,15 +152,14 @@ pub fn analyze_wasm(raw: &[u8]) -> Result<Option<AnalyzedModule>> {
     let needs_async = matches!(
         abi,
         FastAbi::LeanMailbox { .. } | FastAbi::DirectWasiHttp { .. }
-    ) && import_modules
-        .iter()
-        .any(|m| m.starts_with("wasi:io/poll@0.2."));
+    ) && imports_poll;
 
     Ok(Some(AnalyzedModule {
         core_bytes,
         abi,
         import_modules,
         needs_async,
+        creates_timers,
     }))
 }
 
@@ -337,7 +361,7 @@ pub fn strip_wasi_p2_version(module: &str) -> Option<&str> {
 }
 
 /// Computes the AOT `.cwasm` cache path for a core module, if caching is enabled.
-pub fn aot_cache_path(core_bytes: &[u8], epoch_enabled: bool) -> Option<PathBuf> {
+pub fn aot_cache_path(core_bytes: &[u8]) -> Option<PathBuf> {
     if std::env::var_os("SPIN_FAST_NO_AOT_CACHE").is_some() {
         return None;
     }
@@ -354,11 +378,8 @@ pub fn aot_cache_path(core_bytes: &[u8], epoch_enabled: bool) -> Option<PathBuf>
     let mut hasher = Sha256::new();
     hasher.update(b"spin-fast-http-v1:");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hasher.update(if epoch_enabled {
-        b":epoch1:"
-    } else {
-        b":epoch0:"
-    });
+    // Engine settings that change the generated code: epoch interruption is always on.
+    hasher.update(b":epoch1:");
     hasher.update(core_bytes);
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
@@ -373,9 +394,8 @@ pub fn aot_cache_path(core_bytes: &[u8], epoch_enabled: bool) -> Option<PathBuf>
 pub fn compile_or_load_cached(
     engine: &wasmtime::Engine,
     core_bytes: &[u8],
-    epoch_enabled: bool,
 ) -> Result<wasmtime::Module> {
-    if let Some(cache_path) = aot_cache_path(core_bytes, epoch_enabled) {
+    if let Some(cache_path) = aot_cache_path(core_bytes) {
         if cache_path.exists() {
             // SAFETY: The cache file is keyed by SHA-256 of the core bytes + engine config
             // and lives in our user-owned cache directory.
@@ -694,5 +714,53 @@ mod tests {
             "fermyon:spin/llm@2.0.0",
             all
         ));
+    }
+
+    fn analyze(module: &str) -> Option<AnalyzedModule> {
+        analyze_wasm(&wat::parse_str(module).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_guest_that_can_wait_runs_on_a_fiber() {
+        let polls = analyze(
+            r#"(module
+                 (import "wasi:io/poll@0.2.3" "poll" (func (param i32 i32 i32)))
+                 (memory (export "memory") 1)
+                 (func (export "wasi:http/incoming-handler@0.2.3#handle") (param i32 i32)))"#,
+        )
+        .unwrap();
+        // Nothing it can hold is ever pending unless it may start an outbound request.
+        assert!(!polls.can_wait(false));
+        assert!(polls.can_wait(true));
+
+        let sleeps = analyze(
+            r#"(module
+                 (import "wasi:io/poll@0.2.3" "poll" (func (param i32 i32 i32)))
+                 (import "wasi:clocks/monotonic-clock@0.2.3" "subscribe-duration"
+                   (func (param i64) (result i32)))
+                 (memory (export "memory") 1)
+                 (func (export "wasi:http/incoming-handler@0.2.3#handle") (param i32 i32)))"#,
+        )
+        .unwrap();
+        assert!(sleeps.can_wait(false));
+    }
+
+    #[test]
+    fn a_synchronous_abi_that_could_sleep_is_not_eligible() {
+        let laravel = |imports: &str| {
+            analyze(&format!(
+                r#"(module
+                     {imports}
+                     (memory (export "memory") 1)
+                     (func (export "laravel_mailbox_ptr") (result i32) (i32.const 0))
+                     (func (export "laravel_mailbox_handle")))"#
+            ))
+        };
+        let poll = r#"(import "wasi:io/poll@0.2.3" "poll" (func (param i32 i32 i32)))"#;
+        let timer = r#"(import "wasi:clocks/monotonic-clock@0.2.3" "subscribe-duration"
+                         (func (param i64) (result i32)))"#;
+
+        assert!(laravel(poll).is_some_and(|m| !m.can_wait(true)));
+        assert!(laravel(&format!("{poll}{timer}")).is_none());
     }
 }
