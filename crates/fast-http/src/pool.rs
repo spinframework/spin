@@ -134,6 +134,14 @@ impl CompiledComponent {
         )
         .map_err(|e| anyhow::anyhow!("failed to register spin-fast-http host imports: {e}"))?;
 
+        // Resolve every import now. The analysis allowlist is broader than what is linked
+        // (e.g. any `wasi_snapshot_preview1` name), and a module with an unlinked import
+        // would otherwise fail to instantiate on every request. Failing here lets
+        // `FastHttpServer::try_build` hand the app to the standard server instead.
+        linker.instantiate_pre(&module).map_err(|e| {
+            anyhow::anyhow!("core module imports are not all linked by spin-fast-http: {e}")
+        })?;
+
         if epoch_enabled {
             let eng = engine.clone();
             std::thread::Builder::new()
@@ -247,9 +255,7 @@ impl GuestInstance {
                         .data_mut()
                         .reset_for_request(method, target, raw_headers, body, m);
                 } else {
-                    let host = self.store.data_mut();
-                    host.resp_set = false;
-                    host.resp_finished = false;
+                    self.store.data_mut().reset_for_placed_request();
                 }
 
                 if let Err(err) =
@@ -461,17 +467,14 @@ pub async fn execute_request(
                 Default::default()
             };
 
-            // Only populate Host fallback buffers when something didn't fit in the mailbox
-            // or if the guest might fall back to `wasi:http`.
+            // Only copy the request into the Host fallback buffers when something didn't fit
+            // in the mailbox.
             if !(placed.direct && placed.headers && placed.body) {
                 inst.store
                     .data_mut()
                     .reset_for_request(method, target, raw_headers, body, meta);
             } else {
-                // Fast reset: clear only response flags (0 copies!).
-                let host = inst.store.data_mut();
-                host.resp_set = false;
-                host.resp_finished = false;
+                inst.store.data_mut().reset_for_placed_request();
             }
 
             let call_res = call_wasi_handler(compiled, &mut inst.store, handle).await;

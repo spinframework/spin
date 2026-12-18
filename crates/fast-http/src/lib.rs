@@ -1,10 +1,11 @@
 //! `spin-fast-http`: Share-nothing per-core `SO_REUSEPORT` Wasmtime core-module + Mailbox v2
 //! HTTP engine for Spin.
 //!
-//! Designed as a drop-in fast path inside `spin-trigger-http::HttpServer` so `spin up` and
-//! SpinKube (`containerd-shim-spin`) keep 100% Spin manifest, CLI, and SDK parity while
-//! achieving native-beating throughput (1.1x–2.8x faster than native Rust frameworks) on
-//! eligible WASIp2 components (`leptos_wasi`, `laravel-wasi`, and standard Spin SDK components).
+//! A fast path inside `spin-trigger-http::HttpServer`: `spin up` uses it when every HTTP
+//! component of the app is eligible (WASIp2 core-module or mailbox components, and WASIp3
+//! components) and otherwise serves the app with the standard executor. The manifest, CLI
+//! and SDK are unchanged. See `FORK.md` at the repository root for where its behaviour
+//! differs from the standard server, and `benchmarks/` for measurements.
 
 mod compress;
 mod crypto;
@@ -85,9 +86,11 @@ pub struct FastHttpServer {
 }
 
 impl FastHttpServer {
-    /// Attempts to build a [`FastHttpServer`] if ALL provided HTTP components are eligible
-    /// for the core-module fast path. Returns `Ok(None)` if any component requires Spin's
-    /// standard `FactorsExecutor` (e.g., WASIp3, WAGI, or unsupported Spin factors).
+    /// Attempts to build a [`FastHttpServer`] if ALL provided HTTP components are eligible:
+    /// each is either a WASIp2 component whose core module imports only what this crate
+    /// implements, or a WASIp3 component accepted by
+    /// `is_eligible_wasip3_component_with_factors`. Returns `Ok(None)` if any component needs
+    /// Spin's standard `FactorsExecutor` (e.g. WAGI, legacy Spin HTTP, unsupported imports).
     pub fn try_build(cfg: FastHttpServerConfig) -> Result<Option<Self>> {
         if std::env::var_os("SPIN_DISABLE_FAST_HTTP").is_some() {
             return Ok(None);
@@ -122,10 +125,24 @@ impl FastHttpServer {
                     component = %spec.id,
                     abi = ?analyzed.abi,
                     needs_async = analyzed.needs_async,
-                    "spin-fast-http: component eligible for blazingly-fast core engine"
+                    "spin-fast-http: component eligible for the fast core engine"
                 );
-                let compiled =
-                    CompiledComponent::compile(&analyzed, pool_cfg.for_core(cfg.max_reuse_count))?;
+                // A component that passes analysis but cannot be compiled or linked here is
+                // not an error for the app: the standard server may still run it.
+                let compiled = match CompiledComponent::compile(
+                    &analyzed,
+                    pool_cfg.for_core(cfg.max_reuse_count),
+                ) {
+                    Ok(compiled) => compiled,
+                    Err(err) => {
+                        tracing::warn!(
+                            component = %spec.id,
+                            ?err,
+                            "spin-fast-http: could not prepare component, falling back to standard Spin server"
+                        );
+                        return Ok(None);
+                    }
+                };
                 compiled_map.insert(spec.id, CompiledEntry::Core(compiled));
             } else if is_eligible_wasip3_component_with_factors(&spec.wasm_bytes, factor_flags)? {
                 tracing::info!(
@@ -138,7 +155,7 @@ impl FastHttpServer {
                     outbound_mysql = factor_flags.outbound_mysql,
                     outbound_redis = factor_flags.outbound_redis,
                     outbound_http = factor_flags.outbound_http,
-                    "spin-fast-http: component eligible for blazingly-fast WASIp3 engine"
+                    "spin-fast-http: component eligible for the fast WASIp3 engine"
                 );
                 let mut p3_pool_cfg = pool_cfg.for_wasip3(cfg.max_reuse_count);
                 p3_pool_cfg.request_timeout =
@@ -148,7 +165,7 @@ impl FastHttpServer {
                         (None, Some(b)) => Some(b),
                         (None, None) => None,
                     };
-                let compiled = compile_wasip3_with_factors(
+                let compiled = match compile_wasip3_with_factors(
                     &spec.wasm_bytes,
                     p3_pool_cfg,
                     FastFactorStates {
@@ -163,7 +180,17 @@ impl FastHttpServer {
                         outbound_http_self_origin: cfg.outbound_http_self_origin.clone(),
                         outbound_http_interceptor: cfg.outbound_http_interceptor.clone(),
                     },
-                )?;
+                ) {
+                    Ok(compiled) => compiled,
+                    Err(err) => {
+                        tracing::warn!(
+                            component = %spec.id,
+                            ?err,
+                            "spin-fast-http: could not prepare component, falling back to standard Spin server"
+                        );
+                        return Ok(None);
+                    }
+                };
                 compiled_map.insert(spec.id, CompiledEntry::WasiP3(compiled));
             } else {
                 tracing::debug!(
@@ -178,9 +205,11 @@ impl FastHttpServer {
             let r: Arc<str> = Arc::from(raw_route);
             let meta = SpinRouteMeta {
                 raw_route: Arc::clone(&r),
-                based_route: Arc::clone(&r),
-                component_route: r,
+                based_route: r,
+                // As `RouteMatch::raw_route_or_prefix`: the route without its trailing wildcard.
+                component_route: Arc::from(""),
                 path_info: String::new(),
+                path_info_from_target: true,
                 named_wildcards: Vec::new(),
                 client_addr: None,
                 is_tls: cfg.tls_acceptor.is_some(),

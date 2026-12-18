@@ -59,6 +59,19 @@ pub fn addr(ptr: u32) -> usize {
     ptr as usize
 }
 
+/// `wasi:http/types.header-error.invalid-syntax`.
+const HEADER_ERROR_INVALID_SYNTAX: u8 = 0;
+
+/// Returns true if a guest-supplied field can be written to the wire as one header line.
+///
+/// `format_response_into` copies names and values verbatim, so a CR, LF or NUL here would
+/// let a guest that echoes user input split the response.
+fn is_valid_field(name: &str, value: &[u8]) -> bool {
+    !name.is_empty()
+        && name.bytes().all(crate::mailbox::is_token)
+        && memchr::memchr3(b'\r', b'\n', 0, value).is_none()
+}
+
 /// HTTP/1.1 reason phrase for common status codes.
 #[inline]
 pub fn reason(status: u16) -> &'static str {
@@ -83,6 +96,7 @@ pub fn reason(status: u16) -> &'static str {
         409 => "Conflict",
         413 => "Payload Too Large",
         414 => "URI Too Long",
+        417 => "Expectation Failed",
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
@@ -90,6 +104,7 @@ pub fn reason(status: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
         _ => "",
     }
 }
@@ -101,6 +116,9 @@ pub struct SpinRouteMeta {
     pub based_route: Arc<str>,
     pub component_route: Arc<str>,
     pub path_info: String,
+    /// The route is the app's single `/...` route, so the trailing wildcard (and therefore
+    /// `spin-path-info`) is the request path itself and `path_info` is left empty.
+    pub path_info_from_target: bool,
     pub named_wildcards: Vec<(String, String)>,
     pub client_addr: Option<SocketAddr>,
     pub is_tls: bool,
@@ -276,6 +294,32 @@ impl Host {
         self.table.clear();
     }
 
+    /// Clears per-request state when the whole request was placed in the guest's mailbox.
+    ///
+    /// The request is not copied (the guest reads it from the mailbox), but nothing from the
+    /// previous request on this reused instance may survive: a guest that answers through
+    /// `wasi:http` instead of the mailbox would otherwise read the earlier client's request
+    /// or append to its response body.
+    #[inline]
+    pub fn reset_for_placed_request(&mut self) {
+        self.req_method.clear();
+        self.req_target.clear();
+        self.req_raw_headers.clear();
+        self.req_body.clear();
+        self.req_body_pos = 0;
+        if !self.req_route_meta.raw_route.is_empty() {
+            self.req_route_meta = SpinRouteMeta::default();
+        }
+        self.parsed_req_headers.clear();
+        self.parsed_req_headers_ready = false;
+        self.resp_status = 200;
+        self.resp_headers.clear();
+        self.resp_body.clear();
+        self.resp_set = false;
+        self.resp_finished = false;
+        self.table.clear();
+    }
+
     /// Lazily parses raw HTTP/1.1 headers + synthesizes Spin's `spin-*` headers,
     /// reusing the `parsed_req_headers` `Vec` allocation across requests.
     fn ensure_req_headers(&mut self) -> &HeaderPairs {
@@ -319,10 +363,14 @@ impl Host {
                     "spin-full-url".into(),
                     format!("{scheme}://{host}{target}").into_bytes(),
                 ));
-                self.parsed_req_headers.push((
-                    "spin-path-info".into(),
-                    self.req_route_meta.path_info.as_bytes().to_vec(),
-                ));
+                let path_info = if self.req_route_meta.path_info_from_target {
+                    let target = self.req_target.as_slice();
+                    target.split(|&b| b == b'?').next().unwrap_or(target)
+                } else {
+                    self.req_route_meta.path_info.as_bytes()
+                };
+                self.parsed_req_headers
+                    .push(("spin-path-info".into(), path_info.to_vec()));
                 self.parsed_req_headers.push((
                     "spin-matched-route".into(),
                     self.req_route_meta.based_route.as_bytes().to_vec(),
@@ -715,16 +763,22 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
         m,
         "[static]fields.from-list",
         |mut c: Caller<'_, Host>, ptr: u32, len: u32, ret: u32| -> Result<()> {
-            let mut pairs = Vec::with_capacity(len as usize);
-            let raw = mem_read_vec(&c, ptr, len.saturating_mul(16))?;
-            for i in 0..len as usize {
-                let off = i * 16;
-                let k_ptr = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
-                let k_len = u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
-                let v_ptr = u32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap());
-                let v_len = u32::from_le_bytes(raw[off + 12..off + 16].try_into().unwrap());
-                let key = String::from_utf8_lossy(&mem_read_vec(&c, k_ptr, k_len)?).into_owned();
-                let val = mem_read_vec(&c, v_ptr, v_len)?;
+            // `len` is guest-controlled: bounds-check the list against guest memory before
+            // sizing anything from it.
+            let byte_len = len
+                .checked_mul(16)
+                .ok_or_else(|| wasmtime::format_err!("fields.from-list: list length overflows"))?;
+            let raw = mem_read_vec(&c, ptr, byte_len)?;
+            let mut pairs = Vec::with_capacity(raw.len() / 16);
+            for entry in raw.chunks_exact(16) {
+                let word = |i: usize| u32::from_le_bytes(entry[i..i + 4].try_into().unwrap());
+                let key =
+                    String::from_utf8_lossy(&mem_read_vec(&c, word(0), word(4))?).into_owned();
+                let val = mem_read_vec(&c, word(8), word(12))?;
+                if !is_valid_field(&key, &val) {
+                    mem_write_u8(&mut c, ret, 1)?; // Err
+                    return mem_write_u8(&mut c, ret + 4, HEADER_ERROR_INVALID_SYNTAX);
+                }
                 pairs.push((key, val));
             }
             let handle = c.data_mut().table.insert(Resource::Fields(pairs));
@@ -767,6 +821,10 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
          -> Result<()> {
             let key = String::from_utf8_lossy(&mem_read_vec(&c, kp, kl)?).into_owned();
             let val = mem_read_vec(&c, vp, vl)?;
+            if !is_valid_field(&key, &val) {
+                mem_write_u8(&mut c, ret, 1)?; // Err
+                return mem_write_u8(&mut c, ret + 1, HEADER_ERROR_INVALID_SYNTAX);
+            }
             if let Some(Resource::Fields(f)) = c.data_mut().table.get_mut(h) {
                 f.push((key, val));
             }
@@ -800,12 +858,19 @@ fn register_http_types(linker: &mut Linker<Host>, m: &str, needs_async: bool) ->
          ret: u32|
          -> Result<()> {
             let key = String::from_utf8_lossy(&mem_read_vec(&c, kp, kl)?).into_owned();
-            let raw = mem_read_vec(&c, vp, vl.saturating_mul(8))?;
-            let mut vals = Vec::with_capacity(vl as usize);
-            for i in 0..vl as usize {
-                let p = u32::from_le_bytes(raw[i * 8..i * 8 + 4].try_into().unwrap());
-                let l = u32::from_le_bytes(raw[i * 8 + 4..i * 8 + 8].try_into().unwrap());
+            let byte_len = vl
+                .checked_mul(8)
+                .ok_or_else(|| wasmtime::format_err!("fields.set: value list length overflows"))?;
+            let raw = mem_read_vec(&c, vp, byte_len)?;
+            let mut vals = Vec::with_capacity(raw.len() / 8);
+            for entry in raw.chunks_exact(8) {
+                let p = u32::from_le_bytes(entry[..4].try_into().unwrap());
+                let l = u32::from_le_bytes(entry[4..].try_into().unwrap());
                 vals.push(mem_read_vec(&c, p, l)?);
+            }
+            if vals.iter().any(|v| !is_valid_field(&key, v)) {
+                mem_write_u8(&mut c, ret, 1)?; // Err
+                return mem_write_u8(&mut c, ret + 1, HEADER_ERROR_INVALID_SYNTAX);
             }
             if let Some(Resource::Fields(f)) = c.data_mut().table.get_mut(h) {
                 f.retain(|(k, _)| !k.eq_ignore_ascii_case(&key));

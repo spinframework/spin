@@ -362,9 +362,15 @@ impl LaravelMailbox {
 
         {
             let data = memory.data_mut(&mut *store);
-            let target_off = self.at + LARAVEL_OFF_DATA;
-            let headers_off = target_off + self.target_cap;
-            let body_off = headers_off + self.headers_cap;
+            // The capacities come from guest memory: don't let the offsets wrap.
+            let target_off = self.at.checked_add(LARAVEL_OFF_DATA);
+            let headers_off = target_off.and_then(|off| off.checked_add(self.target_cap));
+            let body_off = headers_off.and_then(|off| off.checked_add(self.headers_cap));
+            let (Some(target_off), Some(headers_off), Some(body_off)) =
+                (target_off, headers_off, body_off)
+            else {
+                return Err(wasmtime::format_err!("laravel mailbox offsets overflow"));
+            };
 
             range_mut(data, target_off, tlen)
                 .ok_or_else(|| wasmtime::format_err!("laravel target out of bounds"))?
@@ -562,6 +568,6 @@ const TOKEN_TABLE: [bool; 256] = {
 };
 
 #[inline]
-fn is_token(byte: u8) -> bool {
+pub(crate) fn is_token(byte: u8) -> bool {
     TOKEN_TABLE[byte as usize]
 }

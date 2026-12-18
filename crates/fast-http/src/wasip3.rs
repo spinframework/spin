@@ -1110,7 +1110,8 @@ pub async fn execute_wasip3(
         headers.insert(HeaderName::from_static("spin-full-url"), v);
     }
     let path_only = target_str.split('?').next().unwrap_or(target_str);
-    let path_info = if meta.path_info.is_empty() {
+    // Stock Spin sends the trailing wildcard, which is empty for an exact route.
+    let path_info = if meta.path_info_from_target {
         path_only
     } else {
         meta.path_info.as_str()

@@ -22,7 +22,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::compress;
 use crate::h2;
 use crate::imports::{SpinRouteMeta, reason};
-use crate::mailbox::{push_status_line, write_simple_error};
+use crate::mailbox::{is_token, push_status_line, write_simple_error};
 use crate::pool::{CompiledComponent, GuestInstance, RequestSlice, WorkerPool, execute_request};
 use crate::wasip3::{P3ExecResult, P3WorkerPool, WasiP3Compiled, execute_wasip3};
 
@@ -360,11 +360,16 @@ fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead>, u16> {
         }
         return Ok(None);
     };
+    if header_end_rel > MAX_HEADER_BYTES {
+        return Err(431);
+    }
     let head = &buf[..header_end_rel];
     let body_start = header_end_rel + 4;
 
-    let Some(line_end) = find_crlf(head) else {
-        return Err(400);
+    // A head with no CRLF is a request line with no field lines (e.g. a bare HTTP/1.0 GET).
+    let (line_end, headers_start) = match find_crlf(head) {
+        Some(line_end) => (line_end, line_end + 2),
+        None => (head.len(), head.len()),
     };
     let req_line = &head[..line_end];
     let Some(sp1) = memchr::memchr(b' ', req_line) else {
@@ -376,10 +381,21 @@ fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead>, u16> {
     };
     let target_start = sp1 + 1;
     let target_end = target_start + sp2_rel;
-    let version = &rest1[sp2_rel + 1..];
-    let mut keep_alive = version == b"HTTP/1.1";
+    // RFC 9112 §3: the method is a token and the target carries no whitespace or control
+    // bytes. A bare CR or LF in the request line would otherwise be forwarded to the guest.
+    if sp1 == 0 || !req_line[..sp1].iter().all(|&b| is_token(b)) {
+        return Err(400);
+    }
+    let target = &rest1[..sp2_rel];
+    if target.is_empty() || target.iter().any(|&b| b <= b' ' || b == 0x7f) {
+        return Err(400);
+    }
+    let mut keep_alive = match &rest1[sp2_rel + 1..] {
+        b"HTTP/1.1" => true,
+        b"HTTP/1.0" => false,
+        _ => return Err(505),
+    };
 
-    let headers_start = line_end + 2;
     let headers_end = header_end_rel;
     let mut content_length: Option<usize> = None;
     let mut has_transfer_encoding = false;
@@ -392,18 +408,26 @@ fn parse_head(buf: &[u8]) -> Result<Option<ParsedHead>, u16> {
         let next = find_crlf(rem).unwrap_or(rem.len());
         let line = &rem[..next];
         cursor += next + 2;
-        if line.is_empty() {
-            continue;
-        }
-        // Fast-skip headers that don't start with 'c'/'C', 't'/'T', or 'e'/'E'
-        let first = line[0] | 0x20;
-        if first != b'c' && first != b't' && first != b'e' {
-            continue;
-        }
+        // RFC 9112 §5: every field line is `token ":" OWS value OWS`. Whitespace before the
+        // colon, an obs-fold continuation line, or a bare CR/LF inside a line can make a
+        // front proxy frame the message differently from us (request smuggling), and the
+        // guest-visible header view splits on bare LF. Validate every line, not only the
+        // framing headers, so both views agree.
         let Some(colon) = memchr::memchr(b':', line) else {
             return Err(400);
         };
         let name = &line[..colon];
+        if name.is_empty() || !name.iter().all(|&b| is_token(b)) {
+            return Err(400);
+        }
+        if memchr::memchr3(b'\r', b'\n', 0, &line[colon + 1..]).is_some() {
+            return Err(400);
+        }
+        // Only headers starting with 'c'/'C', 't'/'T', or 'e'/'E' affect framing.
+        let first = name[0] | 0x20;
+        if first != b'c' && first != b't' && first != b'e' {
+            continue;
+        }
         let val = line[colon + 1..].trim_ascii();
         if name.eq_ignore_ascii_case(b"content-length") {
             let Ok(s) = std::str::from_utf8(val) else {
@@ -834,11 +858,23 @@ async fn read_chunked<S: AsyncRead + Unpin>(
             return Err(413);
         }
         let line = &rbuf[cursor..size_end];
-        let hex_part = line.split(|&b| b == b';').next().unwrap_or(line);
-        let Ok(s) = std::str::from_utf8(hex_part) else {
+        // RFC 9112 §7.1: chunk-size is 1*HEXDIG. `from_str_radix` alone would also accept a
+        // leading '+', which other parsers reject.
+        let hex_part = line
+            .split(|&b| b == b';')
+            .next()
+            .unwrap_or(line)
+            .trim_ascii_end();
+        if hex_part.is_empty()
+            || !hex_part.iter().all(u8::is_ascii_hexdigit)
+            || memchr::memchr2(b'\r', b'\n', line).is_some()
+        {
             return Err(400);
-        };
-        let Ok(chunk_len) = usize::from_str_radix(s.trim(), 16) else {
+        }
+        let Some(chunk_len) = std::str::from_utf8(hex_part)
+            .ok()
+            .and_then(|s| usize::from_str_radix(s, 16).ok())
+        else {
             return Err(400);
         };
         cursor = size_end + 2;
@@ -942,10 +978,52 @@ pub(crate) async fn dispatch_http_request_outcome(
     let method = req.method;
     let raw_headers = req.raw_headers;
     let outcome = dispatch_http_request_inner(state, req, client_addr, is_tls, wbuf).await;
-    if state.compress_enabled && matches!(outcome, DispatchOutcome::Buffered) {
-        compress::maybe_compress_http1_response(method, raw_headers, wbuf);
+    let outcome = match outcome {
+        DispatchOutcome::Streaming {
+            status,
+            headers,
+            rx,
+        } if method == b"HEAD" => {
+            // A HEAD response is the header block only. Dropping the receiver stops the
+            // guest's body producer, exactly as a client disconnect would.
+            drop(rx);
+            wbuf.clear();
+            push_status_line(wbuf, status);
+            for (k, v) in &headers {
+                if k.eq_ignore_ascii_case("transfer-encoding") {
+                    continue;
+                }
+                wbuf.extend_from_slice(k.as_bytes());
+                wbuf.extend_from_slice(b": ");
+                wbuf.extend_from_slice(v);
+                wbuf.extend_from_slice(b"\r\n");
+            }
+            wbuf.extend_from_slice(b"\r\n");
+            DispatchOutcome::Buffered
+        }
+        other => other,
+    };
+    if matches!(outcome, DispatchOutcome::Buffered) {
+        strip_forbidden_body(method, wbuf);
+        if state.compress_enabled {
+            compress::maybe_compress_http1_response(method, raw_headers, wbuf);
+        }
     }
     outcome
+}
+
+/// Truncates a buffered wire response to its header block when it must not carry content:
+/// any response to HEAD, and 204/304 responses (RFC 9110 §6.4.1).
+///
+/// Every buffered writer funnels through here, so the engine-generated responses (errors,
+/// health, static responses) and the WASIp3 writer cannot leave body bytes on a keep-alive
+/// connection for the client to misread as the next response.
+fn strip_forbidden_body(method: &[u8], wbuf: &mut Vec<u8>) {
+    // The status code sits at a fixed offset: `HTTP/1.1 NNN`.
+    let bodiless = method == b"HEAD" || matches!(wbuf.get(9..12), Some(b"204" | b"304"));
+    if bodiless && let Some(end) = find_crlfcrlf(wbuf) {
+        wbuf.truncate(end + 4);
+    }
 }
 
 #[inline]
@@ -1138,6 +1216,7 @@ async fn dispatch_http_request_inner(
         based_route: Arc::from(route_match.based_route()),
         component_route: Arc::from(route_match.raw_route_or_prefix()),
         path_info: route_match.trailing_wildcard().into_owned(),
+        path_info_from_target: false,
         named_wildcards: route_match
             .named_wildcards()
             .into_iter()
@@ -1227,4 +1306,153 @@ async fn dispatch_http_request_inner(
         }
     }
     DispatchOutcome::Buffered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(buf: &[u8]) -> Option<u16> {
+        parse_head(buf).err()
+    }
+
+    #[test]
+    fn parses_a_simple_request() {
+        let buf = b"GET /a?b=c HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello";
+        let head = parse_head(buf).unwrap().unwrap();
+        assert_eq!(&buf[..head.method_end], b"GET");
+        assert_eq!(&buf[head.target_start..head.target_end], b"/a?b=c");
+        assert_eq!(
+            &buf[head.headers_start..head.headers_end],
+            b"Host: x\r\nContent-Length: 5"
+        );
+        assert_eq!(&buf[head.body_start..], b"hello");
+        assert_eq!(head.content_length, 5);
+        assert!(head.keep_alive && !head.chunked && !head.expect_continue);
+    }
+
+    #[test]
+    fn waits_for_a_complete_head() {
+        assert!(
+            parse_head(b"GET / HTTP/1.1\r\nHost: x\r\n")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn accepts_a_request_with_no_field_lines() {
+        let buf = b"GET / HTTP/1.0\r\n\r\n";
+        let head = parse_head(buf).unwrap().unwrap();
+        assert_eq!(head.headers_start, head.headers_end);
+        assert_eq!(head.body_start, buf.len());
+        assert!(!head.keep_alive);
+    }
+
+    #[test]
+    fn rejects_framing_headers_a_proxy_could_read_differently() {
+        // Whitespace before the colon.
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello"),
+            Some(400)
+        );
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n"),
+            Some(400)
+        );
+        // Bare LF and bare CR inside a field line.
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nX-A: b\nContent-Length: 5\r\n\r\nhello"),
+            Some(400)
+        );
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nX-A: b\rContent-Length: 5\r\n\r\nhello"),
+            Some(400)
+        );
+        // obs-fold continuation.
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nX-A: b\r\n Content-Length: 5\r\n\r\nhello"),
+            Some(400)
+        );
+        // A field line with no colon, whatever its first letter.
+        assert_eq!(status(b"GET / HTTP/1.1\r\nHost x\r\n\r\n"), Some(400));
+    }
+
+    #[test]
+    fn rejects_conflicting_framing() {
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"),
+            Some(400)
+        );
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            Some(400)
+        );
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\n"),
+            Some(400)
+        );
+        assert_eq!(
+            status(b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n"),
+            Some(400)
+        );
+    }
+
+    #[test]
+    fn rejects_a_malformed_request_line() {
+        assert_eq!(status(b"GET / HTTP/2.0\r\n\r\n"), Some(505));
+        assert_eq!(status(b"GET / HTTP/1.1 junk\r\n\r\n"), Some(505));
+        assert_eq!(status(b"GET /a\nb HTTP/1.1\r\nHost: x\r\n\r\n"), Some(400));
+        assert_eq!(status(b"G(T / HTTP/1.1\r\n\r\n"), Some(400));
+        assert_eq!(status(b"GET  HTTP/1.1\r\n\r\n"), Some(400));
+    }
+
+    #[test]
+    fn enforces_the_header_limit_when_the_head_arrives_in_one_read() {
+        let mut buf = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        buf.resize(buf.len() + MAX_HEADER_BYTES, b'a');
+        buf.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(status(&buf), Some(431));
+    }
+
+    #[test]
+    fn responses_that_must_not_carry_content_are_cut_at_the_header_block() {
+        let with_body = b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\n\r\nNot Found";
+        let headers_only = b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\n\r\n";
+
+        let mut wbuf = with_body.to_vec();
+        strip_forbidden_body(b"GET", &mut wbuf);
+        assert_eq!(wbuf, with_body);
+
+        strip_forbidden_body(b"HEAD", &mut wbuf);
+        assert_eq!(wbuf, headers_only);
+
+        for status in ["204 No Content", "304 Not Modified"] {
+            let mut wbuf = format!("HTTP/1.1 {status}\r\netag: \"a\"\r\n\r\nstale").into_bytes();
+            strip_forbidden_body(b"GET", &mut wbuf);
+            assert_eq!(
+                wbuf,
+                format!("HTTP/1.1 {status}\r\netag: \"a\"\r\n\r\n").into_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chunk_size_must_be_plain_hex() {
+        async fn decode(body: &[u8]) -> Result<Vec<u8>, u16> {
+            let mut rbuf = body.to_vec();
+            let mut tmp = [0u8; 64];
+            read_chunked(&mut tokio::io::empty(), &mut rbuf, 0, &mut tmp)
+                .await
+                .map(|(out, _)| out)
+        }
+        assert_eq!(decode(b"5\r\nhello\r\n0\r\n\r\n").await.unwrap(), b"hello");
+        assert_eq!(
+            decode(b"5;ext=1\r\nhello\r\n0\r\n\r\n").await.unwrap(),
+            b"hello"
+        );
+        assert_eq!(decode(b"+5\r\nhello\r\n0\r\n\r\n").await, Err(400));
+        assert_eq!(decode(b" 5\r\nhello\r\n0\r\n\r\n").await, Err(400));
+        assert_eq!(decode(b"\r\nhello\r\n0\r\n\r\n").await, Err(400));
+    }
 }
