@@ -162,9 +162,14 @@ impl WorkerState {
         for (id, pool) in &self.p3_pools {
             if let CompiledEntry::WasiP3(compiled) = &self.shared.components[id] {
                 let worker_http = pool.borrow().worker_outbound_http();
+                let worker_redis = pool.borrow().worker_outbound_redis();
                 for _ in 0..2 {
-                    if let Ok(inst) =
-                        P3WorkerPool::instantiate_from(compiled, worker_http.as_ref()).await
+                    if let Ok(inst) = P3WorkerPool::instantiate_from(
+                        compiled,
+                        worker_http.as_ref(),
+                        worker_redis.as_ref(),
+                    )
+                    .await
                     {
                         pool.borrow_mut().checkin(inst);
                     }
@@ -1052,7 +1057,13 @@ async fn dispatch_http_request_inner(
                         Some(inst) => Ok(inst),
                         None => {
                             let worker_http = pool_rc.borrow().worker_outbound_http();
-                            P3WorkerPool::instantiate_from(compiled, worker_http.as_ref()).await
+                            let worker_redis = pool_rc.borrow().worker_outbound_redis();
+                            P3WorkerPool::instantiate_from(
+                                compiled,
+                                worker_http.as_ref(),
+                                worker_redis.as_ref(),
+                            )
+                            .await
                         }
                     };
                     match inst_res {
@@ -1176,7 +1187,13 @@ async fn dispatch_http_request_inner(
                 Some(inst) => Ok(inst),
                 None => {
                     let worker_http = pool_rc.borrow().worker_outbound_http();
-                    P3WorkerPool::instantiate_from(compiled, worker_http.as_ref()).await
+                    let worker_redis = pool_rc.borrow().worker_outbound_redis();
+                    P3WorkerPool::instantiate_from(
+                        compiled,
+                        worker_http.as_ref(),
+                        worker_redis.as_ref(),
+                    )
+                    .await
                 }
             };
             match inst_res {

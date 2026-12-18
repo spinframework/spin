@@ -1,0 +1,11 @@
+[package]
+name = "probe_sqlite_open"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+http.workspace = true
+spin-sdk.workspace = true
+
+[lib]
+crate-type = ["cdylib"]

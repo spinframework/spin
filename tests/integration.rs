@@ -1,3 +1,5 @@
+#![allow(renamed_and_removed_lints)]
+
 pub mod testcases;
 
 mod integration_tests {
@@ -420,12 +422,28 @@ mod integration_tests {
 
     #[test]
     #[cfg(feature = "extern-dependencies-tests")]
-    #[allow(dependency_on_unit_never_type_fallback)]
-    /// Test that basic redis trigger support works
     fn redis_async_trigger_smoke_test() -> anyhow::Result<()> {
+        run_redis_async_trigger(1, 2)
+    }
+
+    #[test]
+    #[cfg(feature = "extern-dependencies-tests")]
+    fn redis_async_trigger_parallel_fan_out() -> anyhow::Result<()> {
+        run_redis_async_trigger(2, 2)
+    }
+
+    #[test]
+    #[cfg(feature = "extern-dependencies-tests")]
+    fn redis_async_trigger_reclaims_idle_memory() -> anyhow::Result<()> {
+        run_redis_async_trigger(2, 1)
+    }
+
+    #[cfg(feature = "extern-dependencies-tests")]
+    #[allow(dependency_on_unit_never_type_fallback)]
+    fn run_redis_async_trigger(slots: usize, memories: usize) -> anyhow::Result<()> {
         use anyhow::Context;
         use redis::Commands;
-        run_test(
+        crate::testcases::run_test_inited(
             "redis-async-trigger-smoke-test",
             SpinConfig {
                 binary_path: spin_binary(),
@@ -434,6 +452,14 @@ mod integration_tests {
             },
             ServicesConfig::new(vec!["redis"])?,
             move |env| {
+                env.set_env_var("SPIN_WASMTIME_INSTANCE_COUNT", slots.to_string());
+                env.set_env_var("SPIN_WASMTIME_TOTAL_MEMORIES", memories.to_string());
+                env.set_env_var("SPIN_REDIS_MAX_CONCURRENCY", slots.to_string());
+                env.set_env_var("SPIN_WASMTIME_POOLING", "1".to_string());
+                env.set_env_var("SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS", "1".to_string());
+                Ok(())
+            },
+            move |env| {
                 let redis_port = env
                     .services_mut()
                     .get_port(6379)?
@@ -441,33 +467,38 @@ mod integration_tests {
 
                 let mut redis = redis::Client::open(format!("redis://localhost:{redis_port}"))
                     .context("could not connect to redis in test")?;
-                redis
-                    .publish::<_, _, ()>("my-channel", "msg-from-test")
-                    .context("could not publish test message to redis")?;
+                for (channel, component, msg) in [
+                    ("my-channel", "hello", "first"),
+                    ("my-channel", "hello", "reused"),
+                    ("other-channel", "other", "second"),
+                    ("my-channel", "hello", "third"),
+                    ("my-channel", "hello", "spin-after-return"),
+                    ("other-channel", "other", "after-timeout"),
+                    ("shared", "hello", "fan-out"),
+                ] {
+                    let subscribers = redis
+                        .publish::<_, _, usize>(channel, msg)
+                        .context("could not publish test message to redis")?;
+                    assert_eq!(subscribers, 1);
+                    let path = format!(".spin/logs/{component}_stdout.txt");
+                    let expected = format!("Got message: '{msg}'");
+                    assert_eventually!(
+                        {
+                            env.read_file(&path).is_ok_and(|logs| {
+                                String::from_utf8_lossy(&logs).contains(&expected)
+                            })
+                        },
+                        5
+                    );
+                }
                 assert_eventually!(
                     {
-                        match env.read_file(".spin/logs/hello_stdout.txt") {
-                            Ok(logs) => {
-                                let logs = String::from_utf8_lossy(&logs);
-                                logs.contains("Got message: 'msg-from-test'")
-                            }
-                            Err(e)
-                                if e.downcast_ref()
-                                    .map(|e: &std::io::Error| {
-                                        e.kind() == std::io::ErrorKind::NotFound
-                                    })
-                                    .unwrap_or_default() =>
-                            {
-                                false
-                            }
-                            Err(e) => {
-                                return Err(
-                                    anyhow::anyhow!("could not read stdout file: {e}").into()
-                                );
-                            }
-                        }
+                        env.read_file(".spin/logs/other_stdout.txt")
+                            .is_ok_and(|logs| {
+                                String::from_utf8_lossy(&logs).contains("Got message: 'fan-out'")
+                            })
                     },
-                    2
+                    5
                 );
                 Ok(())
             },

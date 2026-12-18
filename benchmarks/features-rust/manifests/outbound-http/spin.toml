@@ -10,4 +10,4 @@ component = "feat-outbound-http"
 
 [component.feat-outbound-http]
 source = "../../components/target/wasm32-wasip2/release/feat_outbound_http.wasm"
-allowed_outbound_hosts = ["http://127.0.0.1:39409"]
+allowed_outbound_hosts = ["http://127.0.0.1:62109"]

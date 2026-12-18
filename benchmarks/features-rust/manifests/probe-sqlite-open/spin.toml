@@ -1,0 +1,13 @@
+spin_manifest_version = 2
+
+[application]
+name = "probe-sqlite-open-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/sqlite"
+component = "probe-sqlite-open"
+
+[component.probe-sqlite-open]
+source = "../../components/target/wasm32-wasip2/release/probe_sqlite_open.wasm"
+sqlite_databases = ["default"]

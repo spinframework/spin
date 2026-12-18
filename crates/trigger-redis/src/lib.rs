@@ -1,7 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::Context;
-use futures::{StreamExt, TryFutureExt};
+use futures::{FutureExt, StreamExt};
 use redis::{Client, Msg};
 use serde::Deserialize;
 use spin_factor_variables::VariablesFactor;
@@ -11,13 +11,26 @@ use spin_world::exports::fermyon::spin::inbound_redis as v1;
 use spin_world::exports::spin::redis::inbound_redis as v3;
 use tokio::{sync::Semaphore, task::JoinSet};
 use tracing::{Level, instrument};
+mod store_pool;
+use store_pool::StorePool;
 
 const MAX_CONCURRENCY_ENV: &str = "SPIN_REDIS_MAX_CONCURRENCY";
 const MAX_INSTANCE_COUNT_ENV: &str = "SPIN_MAX_INSTANCE_COUNT";
+const MAX_INSTANCE_REUSE_COUNT_ENV: &str = "SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT";
+const MAX_IDLE_ACTORS_ENV: &str = "SPIN_REDIS_MAX_IDLE_ACTORS";
+const ACTOR_IDLE_TIMEOUT_SECS_ENV: &str = "SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS";
 const WASMTIME_INSTANCE_COUNT_ENV: &str = "SPIN_WASMTIME_INSTANCE_COUNT";
+const TOTAL_MEMORIES_ENV: &str = "SPIN_WASMTIME_TOTAL_MEMORIES";
+const TOTAL_TABLES_ENV: &str = "SPIN_WASMTIME_TOTAL_TABLES";
 const DEFAULT_POOL_INSTANCE_LIMIT: usize = 1_000;
 const MIN_DEFAULT_CONCURRENCY: usize = 16;
 const MAX_DEFAULT_CONCURRENCY: usize = 64;
+/// Default number of messages a WASIp3 Redis actor may handle before it is retired.
+/// Guest globals and linear memory persist across those messages; set
+/// `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT=1` to restore a fresh instance per message.
+const DEFAULT_REDIS_INSTANCE_REUSE_COUNT: usize = 128;
+const DEFAULT_MAX_IDLE_ACTORS: usize = MAX_DEFAULT_CONCURRENCY;
+const DEFAULT_ACTOR_IDLE_TIMEOUT_SECS: u64 = 60;
 
 fn default_max_concurrency() -> usize {
     std::thread::available_parallelism()
@@ -44,7 +57,7 @@ fn parse_max_concurrency(
     concurrency_val: Option<&str>,
     wasmtime_instance_count: Option<&str>,
     max_instance_count: Option<&str>,
-) -> usize {
+) -> (usize, usize) {
     let requested = parse_positive_usize(
         concurrency_val,
         MAX_CONCURRENCY_ENV,
@@ -60,23 +73,105 @@ fn parse_max_concurrency(
         WASMTIME_INSTANCE_COUNT_ENV,
         base_pool_limit,
     );
-    requested
-        .min(pool_limit)
-        .min(Semaphore::MAX_PERMITS.min(u32::MAX as usize))
-        .max(1)
+    let limit = pool_limit
+        .min(Semaphore::MAX_PERMITS)
+        .min(u32::MAX as usize);
+    (requested.min(limit), limit)
 }
 
-fn max_concurrency() -> usize {
-    let concurrency_val = std::env::var(MAX_CONCURRENCY_ENV).ok();
-    let wasmtime_instance_count = std::env::var(WASMTIME_INSTANCE_COUNT_ENV).ok();
-    let max_instance_count = std::env::var(MAX_INSTANCE_COUNT_ENV).ok();
-    parse_max_concurrency(
-        concurrency_val.as_deref(),
-        wasmtime_instance_count.as_deref(),
-        max_instance_count.as_deref(),
+fn parse_max_instance_reuse_count(value: Option<&str>) -> usize {
+    parse_positive_usize(
+        value,
+        MAX_INSTANCE_REUSE_COUNT_ENV,
+        DEFAULT_REDIS_INSTANCE_REUSE_COUNT,
     )
 }
 
+fn max_instance_reuse_count() -> usize {
+    parse_max_instance_reuse_count(std::env::var(MAX_INSTANCE_REUSE_COUNT_ENV).ok().as_deref())
+}
+
+fn max_idle_actors() -> usize {
+    parse_positive_usize(
+        std::env::var(MAX_IDLE_ACTORS_ENV).ok().as_deref(),
+        MAX_IDLE_ACTORS_ENV,
+        DEFAULT_MAX_IDLE_ACTORS,
+    )
+}
+
+fn actor_idle_timeout() -> Duration {
+    Duration::from_secs(parse_positive_usize(
+        std::env::var(ACTOR_IDLE_TIMEOUT_SECS_ENV).ok().as_deref(),
+        ACTOR_IDLE_TIMEOUT_SECS_ENV,
+        DEFAULT_ACTOR_IDLE_TIMEOUT_SECS as usize,
+    ) as u64)
+}
+
+fn reusable_actor_result(result: &anyhow::Result<()>, uses: usize, max_reuse_count: usize) -> bool {
+    result.is_ok() && uses < max_reuse_count
+}
+
+fn concurrency_limits<F: RuntimeFactors>(
+    app: &TriggerApp<RedisTrigger, F>,
+    subscribers: &HashMap<String, ChannelComponents>,
+) -> anyhow::Result<(usize, usize)> {
+    let concurrency_val = std::env::var(MAX_CONCURRENCY_ENV).ok();
+    let wasmtime_instance_count = std::env::var(WASMTIME_INSTANCE_COUNT_ENV).ok();
+    let max_instance_count = std::env::var(MAX_INSTANCE_COUNT_ENV).ok();
+    let (concurrency, mut limit) = parse_max_concurrency(
+        concurrency_val.as_deref(),
+        wasmtime_instance_count.as_deref(),
+        max_instance_count.as_deref(),
+    );
+    if app.engine().as_ref().pooling_allocator_metrics().is_some() {
+        // Spin core defaults both budgets from SPIN_MAX_INSTANCE_COUNT, not
+        // SPIN_WASMTIME_INSTANCE_COUNT. Each slot must fit any Redis handler.
+        let base = parse_positive_usize(
+            max_instance_count.as_deref(),
+            MAX_INSTANCE_COUNT_ENV,
+            DEFAULT_POOL_INSTANCE_LIMIT,
+        );
+        let memories = std::env::var(TOTAL_MEMORIES_ENV)
+            .ok()
+            .map_or(base, |s| s.parse().expect("validated by Spin core"));
+        let tables = std::env::var(TOTAL_TABLES_ENV)
+            .ok()
+            .map_or(base.saturating_mul(2), |s| {
+                s.parse().expect("validated by Spin core")
+            });
+        for id in subscribers
+            .values()
+            .flat_map(|channels| channels.values().flatten())
+        {
+            let Some(resources) = app.get_component(id)?.resources_required() else {
+                // Imported core modules have no static resource count.
+                limit = 1;
+                continue;
+            };
+            for (total, required, name) in [
+                (memories, resources.num_memories, TOTAL_MEMORIES_ENV),
+                (tables, resources.num_tables, TOTAL_TABLES_ENV),
+            ] {
+                if let Some(count) = total.checked_div(required as usize) {
+                    anyhow::ensure!(
+                        count > 0,
+                        "Redis component {id:?} needs {required} slots but {name}={total}"
+                    );
+                    limit = limit.min(count);
+                }
+            }
+        }
+    }
+    Ok((concurrency.min(limit), limit))
+}
+
+/// Redis trigger.
+///
+/// WASIp3 Redis actors are reused for up to `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT`
+/// messages (default 128), so guest globals and linear memory persist across
+/// those messages. Set it to `1` for a fresh instance per message. Idle actors
+/// are bounded by `SPIN_REDIS_MAX_IDLE_ACTORS` (default 64) and are discarded
+/// after `SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS` seconds (default 60).
 pub struct RedisTrigger;
 
 /// Redis trigger metadata.
@@ -167,10 +262,12 @@ impl<F: RuntimeFactors> Trigger<F> for RedisTrigger {
                 .push(component_id);
         }
 
-        // Start subscriber(s) sharing a single instance-concurrency budget so
-        // concurrent bursts never exceed the Wasmtime pooling allocator limit.
+        // Dispatch permits cover active handlers. Store slots cover both active
+        // handlers and idle guests across all Redis servers.
         let trigger_app = Arc::new(trigger_app);
-        let concurrency = max_concurrency();
+        let (concurrency, store_limit) =
+            concurrency_limits(&trigger_app, &server_channel_components)?;
+        let stores = StorePool::new(store_limit, max_idle_actors(), actor_idle_timeout());
         let semaphore = Arc::new(Semaphore::new(concurrency));
         let mut subscriber_tasks = Vec::new();
         for (address, channel_components) in server_channel_components {
@@ -180,6 +277,7 @@ impl<F: RuntimeFactors> Trigger<F> for RedisTrigger {
                 channel_components,
                 concurrency,
                 semaphore.clone(),
+                stores.clone(),
             )?;
             let task = tokio::spawn(subscriber.run_listener());
             subscriber_tasks.push(task);
@@ -199,7 +297,9 @@ struct Subscriber<F: RuntimeFactors> {
     client: Client,
     trigger_app: Arc<TriggerApp<RedisTrigger, F>>,
     channel_components: ChannelComponents,
-    handlers: HashMap<String, HandlerType>,
+    handlers: HashMap<String, Arc<HandlerType>>,
+    stores: Arc<StorePool<HandlerType, V3Actor<F>>>,
+    max_reuse_count: usize,
     concurrency: usize,
     semaphore: Arc<Semaphore>,
 }
@@ -211,6 +311,7 @@ impl<F: RuntimeFactors> Subscriber<F> {
         channel_components: ChannelComponents,
         concurrency: usize,
         semaphore: Arc<Semaphore>,
+        stores: Arc<StorePool<HandlerType, V3Actor<F>>>,
     ) -> anyhow::Result<Self> {
         let client = Client::open(address)?;
         let mut handlers = HashMap::new();
@@ -218,9 +319,12 @@ impl<F: RuntimeFactors> Subscriber<F> {
             for component_id in components {
                 if !handlers.contains_key(component_id) {
                     let pre = trigger_app.get_instance_pre(component_id)?;
-                    let handler_type = HandlerType::from_instance_pre(pre).with_context(|| {
-                        format!("failed to resolve Redis handler for component {component_id:?}")
-                    })?;
+                    let handler_type =
+                        Arc::new(HandlerType::from_instance_pre(pre).with_context(|| {
+                            format!(
+                                "failed to resolve Redis handler for component {component_id:?}"
+                            )
+                        })?);
                     handlers.insert(component_id.clone(), handler_type);
                 }
             }
@@ -230,6 +334,8 @@ impl<F: RuntimeFactors> Subscriber<F> {
             trigger_app,
             channel_components,
             handlers,
+            stores,
+            max_reuse_count: max_instance_reuse_count(),
             concurrency,
             semaphore,
         })
@@ -290,10 +396,10 @@ impl<F: RuntimeFactors> Subscriber<F> {
                 .await
                 .expect("concurrency semaphore is never closed");
             let subscriber = Arc::clone(&subscriber);
-            let server_addr = server_addr.clone();
             in_flight.spawn(async move {
                 let _permit = permit;
                 if let Err(err) = subscriber.handle_message(msg, needed).await {
+                    let server_addr = subscriber.client.get_connection_info().addr();
                     tracing::error!("Error handling message from {server_addr}: {err}");
                 }
             });
@@ -318,16 +424,19 @@ impl<F: RuntimeFactors> Subscriber<F> {
             anyhow::bail!("message from unexpected channel {channel:?}");
         };
 
+        let dispatch = async |component_id: &str| {
+            tracing::trace!("Executing Redis component {component_id}");
+            if let Err(err) = self.dispatch_handler(&msg, component_id).await {
+                tracing::error!(%channel, %component_id, "Redis handler failed: {err:#}");
+            }
+        };
         let chunk_size = max_parallel_components.max(1);
         for chunk in component_ids.chunks(chunk_size) {
-            let dispatch_futures = chunk.iter().map(|component_id| {
-                tracing::trace!("Executing Redis component {component_id}");
-                self.dispatch_handler(&msg, component_id)
-                    .inspect_err(move |err| {
-                        tracing::info!("Component {component_id} handler failed: {err}");
-                    })
-            });
-            futures::future::join_all(dispatch_futures).await;
+            if let [component_id] = chunk {
+                dispatch(component_id).await;
+            } else {
+                futures::future::join_all(chunk.iter().map(|id| dispatch(id))).await;
+            }
         }
 
         Ok(())
@@ -345,39 +454,92 @@ impl<F: RuntimeFactors> Subscriber<F> {
             format!("no pre-resolved Redis handler for component {component_id:?}")
         })?;
 
-        let (instance, mut store) = self
-            .trigger_app
-            .prepare(component_id)?
-            .instantiate(())
-            .await?;
-
-        match handler_type {
-            HandlerType::V1(guest_indices) => {
-                let guest = guest_indices.load(&mut store, &instance)?;
-
-                let payload = msg.get_payload_bytes().to_vec();
-
-                guest
-                    .call_handle_message(&mut store, &payload)
-                    .await?
-                    .context("Redis handler returned an error")
+        let mut slot = self.stores.checkout(handler_type).await;
+        let payload = msg.get_payload_bytes().to_vec();
+        let mut actor = match slot.value.take() {
+            Some(actor) => actor,
+            None => {
+                let (instance, mut store) = self
+                    .trigger_app
+                    .prepare(component_id)?
+                    .instantiate(())
+                    .await?;
+                let guest = match &**handler_type {
+                    HandlerType::V1(indices) => {
+                        return indices
+                            .load(&mut store, &instance)?
+                            .call_handle_message(&mut store, &payload)
+                            .await?
+                            .context("Redis handler returned an error");
+                    }
+                    HandlerType::V3(indices) => indices.load(&mut store, &instance)?,
+                };
+                V3Actor {
+                    store,
+                    guest,
+                    uses: 0,
+                }
             }
-            HandlerType::V3(guest_indices) => {
-                let guest = guest_indices.load(&mut store, &instance)?;
-
-                let payload = msg.get_payload_bytes().to_vec();
-                let res = std::pin::pin!(store.as_mut().run_concurrent(async |accessor| {
-                    guest.call_handle_message(accessor, payload).await
-                }))
-                .await;
-
-                res.map_err(|e| anyhow::anyhow!("{e}"))
-                    .context("Redis handler returned an error (run_concurrent)")?
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-                    .context("Redis handler returned an error")?
-                    .context("Redis handler returned an error")
-            }
+        };
+        // Poll Wasmtime (including host calls) inside this message's consumer
+        // span. Only guest state, never a task or span, survives checkin.
+        let result = actor.handle(payload, self.stores.timeout).await;
+        if reusable_actor_result(&result, actor.uses, self.max_reuse_count) {
+            slot.value = Some(actor);
+            self.stores.checkin(handler_type.clone(), slot);
         }
+        result
+    }
+}
+
+struct V3Actor<F: RuntimeFactors> {
+    store: spin_trigger::Store<RedisTrigger, F>,
+    guest: v3::Guest,
+    uses: usize,
+}
+
+impl<F: RuntimeFactors> V3Actor<F> {
+    async fn handle(&mut self, payload: Vec<u8>, drain_timeout: Duration) -> anyhow::Result<()> {
+        self.uses += 1;
+        let guest = &self.guest;
+        let drained = {
+            std::pin::pin!(self.store.as_mut().run_concurrent(async |accessor| {
+                guest
+                    .call_handle_message(accessor, payload)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Redis handler call failed: {e}"))?
+                    .context("Redis handler returned an error")?;
+                Ok::<_, anyhow::Error>(
+                    std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx))
+                        .now_or_never()
+                        .is_some(),
+                )
+            }))
+            .await
+            .map_err(|e| anyhow::anyhow!("Redis handler run_concurrent failed: {e}"))??
+        };
+        if drained {
+            return Ok(());
+        }
+
+        // Bound only post-return work. Epochs interrupt non-yielding Wasm;
+        // the outer timer cancels a run_concurrent suspended on host I/O.
+        let deadline = std::time::Instant::now()
+            .checked_add(drain_timeout)
+            .context("Redis actor idle timeout is too large")?;
+        self.store.set_deadline(deadline);
+        tokio::time::timeout_at(
+            deadline.into(),
+            self.store.as_mut().run_concurrent(async |accessor| {
+                std::future::poll_fn(|cx| accessor.poll_no_interesting_tasks(cx)).await
+            }),
+        )
+        .await
+        .context("Redis guest still had pending tasks after its idle timeout")?
+        .map_err(|e| anyhow::anyhow!("Redis guest drain failed: {e}"))?;
+        // Restore StoreBuilder's unbounded deadline for the next handler.
+        self.store.as_mut().set_epoch_deadline(u64::MAX / 2);
+        Ok(())
     }
 }
 
@@ -416,23 +578,70 @@ mod tests {
     fn parse_max_concurrency_defaults_and_overrides() {
         let default = default_max_concurrency();
         assert!((MIN_DEFAULT_CONCURRENCY..=MAX_DEFAULT_CONCURRENCY).contains(&default));
-        assert_eq!(parse_max_concurrency(None, None, None), default);
-        assert_eq!(parse_max_concurrency(Some("1"), None, None), 1);
-        assert_eq!(parse_max_concurrency(Some(" 32 "), None, None), 32);
-        assert_eq!(parse_max_concurrency(Some("0"), None, None), default);
-        assert_eq!(parse_max_concurrency(Some("-4"), None, None), default);
+        assert_eq!(parse_max_concurrency(None, None, None).0, default);
+        assert_eq!(parse_max_concurrency(Some("1"), None, None).0, 1);
+        assert_eq!(parse_max_concurrency(Some(" 32 "), None, None).0, 32);
+        assert_eq!(parse_max_concurrency(Some("0"), None, None).0, default);
+        assert_eq!(parse_max_concurrency(Some("-4"), None, None).0, default);
         assert_eq!(
-            parse_max_concurrency(Some("not-a-number"), None, None),
+            parse_max_concurrency(Some("not-a-number"), None, None).0,
             default
         );
     }
 
     #[test]
     fn parse_max_concurrency_clamps_to_pool_instance_limits() {
-        assert_eq!(parse_max_concurrency(Some("64"), None, Some("8")), 8);
-        assert_eq!(parse_max_concurrency(Some("64"), Some("4"), Some("16")), 4);
-        assert_eq!(parse_max_concurrency(None, Some("2"), None), 2);
-        assert_eq!(parse_max_concurrency(Some("64"), Some("1"), None), 1);
-        assert_eq!(parse_max_concurrency(Some("8"), Some("32"), Some("16")), 8);
+        assert_eq!(parse_max_concurrency(Some("64"), None, Some("8")).0, 8);
+        assert_eq!(
+            parse_max_concurrency(Some("64"), Some("4"), Some("16")).0,
+            4
+        );
+        assert_eq!(parse_max_concurrency(None, Some("2"), None).0, 2);
+        assert_eq!(parse_max_concurrency(Some("64"), Some("1"), None).0, 1);
+        assert_eq!(
+            parse_max_concurrency(Some("8"), Some("32"), Some("16")),
+            (8, 32)
+        );
+    }
+
+    #[test]
+    fn parse_max_instance_reuse_count_defaults_and_overrides() {
+        assert_eq!(parse_max_instance_reuse_count(None), 128);
+        assert_eq!(parse_max_instance_reuse_count(Some("1")), 1);
+        assert_eq!(parse_max_instance_reuse_count(Some(" 32 ")), 32);
+        assert_eq!(parse_max_instance_reuse_count(Some("0")), 128);
+        assert_eq!(parse_max_instance_reuse_count(Some("invalid")), 128);
+    }
+
+    #[test]
+    fn max_instance_reuse_count_uses_default_and_environment_override() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+        // SAFETY: this test is the only test in the crate that mutates this
+        // variable, and the lock serializes repeated test invocations.
+        unsafe {
+            std::env::remove_var(MAX_INSTANCE_REUSE_COUNT_ENV);
+        }
+        assert_eq!(max_instance_reuse_count(), 128);
+        // SAFETY: same as above.
+        unsafe {
+            std::env::set_var(MAX_INSTANCE_REUSE_COUNT_ENV, "1");
+        }
+        assert_eq!(max_instance_reuse_count(), 1);
+        // SAFETY: same as above.
+        unsafe {
+            std::env::remove_var(MAX_INSTANCE_REUSE_COUNT_ENV);
+        }
+    }
+
+    #[test]
+    fn actor_reuse_retires_at_limit_and_after_error() {
+        let ok: anyhow::Result<()> = Ok(());
+        assert!(reusable_actor_result(&ok, 1, 128));
+        assert!(reusable_actor_result(&ok, 127, 128));
+        assert!(!reusable_actor_result(&ok, 128, 128));
+
+        let err: anyhow::Result<()> = Err(anyhow::anyhow!("handler failed"));
+        assert!(!reusable_actor_result(&err, 1, 128));
     }
 }

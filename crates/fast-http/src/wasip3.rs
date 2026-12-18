@@ -78,6 +78,7 @@ impl P3Host {
         factors: &FastFactorStates,
         component_id: &str,
         worker_outbound_http: Option<&spin_factor_outbound_http::AppState>,
+        worker_outbound_redis: Option<&spin_factor_outbound_redis::AppState>,
     ) -> Self {
         let mut builder = WasiCtxBuilder::new();
         for (k, v) in env {
@@ -137,13 +138,15 @@ impl P3Host {
                 .map(|my| my.build_instance_state(n.allowed_hosts.clone()))
         });
         let outbound_redis = net.as_ref().and_then(|n| {
-            factors.outbound_redis.as_ref().map(|r| {
-                r.build_instance_state(
-                    component_id,
-                    n.allowed_hosts.clone(),
-                    n.blocked_networks.clone(),
-                )
-            })
+            worker_outbound_redis
+                .or(factors.outbound_redis.as_ref())
+                .map(|r| {
+                    r.build_instance_state(
+                        component_id,
+                        n.allowed_hosts.clone(),
+                        n.blocked_networks.clone(),
+                    )
+                })
         });
         let outbound_http = net.as_ref().and_then(|n| {
             worker_outbound_http
@@ -359,6 +362,7 @@ pub struct P3WorkerPool {
     compiled: Arc<WasiP3Compiled>,
     idle: Vec<P3Instance>,
     worker_outbound_http: Option<spin_factor_outbound_http::AppState>,
+    worker_outbound_redis: Option<spin_factor_outbound_redis::AppState>,
 }
 
 impl P3WorkerPool {
@@ -368,16 +372,27 @@ impl P3WorkerPool {
             .outbound_http
             .as_ref()
             .map(|h| h.with_worker_http_clients());
+        let worker_outbound_redis = compiled
+            .factors
+            .outbound_redis
+            .as_ref()
+            .map(|r| r.with_worker_connection_cache());
         Self {
             idle: Vec::with_capacity(compiled.pool_capacity.min(32)),
             compiled,
             worker_outbound_http,
+            worker_outbound_redis,
         }
     }
 
     #[inline]
     pub fn worker_outbound_http(&self) -> Option<spin_factor_outbound_http::AppState> {
         self.worker_outbound_http.clone()
+    }
+
+    #[inline]
+    pub fn worker_outbound_redis(&self) -> Option<spin_factor_outbound_redis::AppState> {
+        self.worker_outbound_redis.clone()
     }
 
     #[inline]
@@ -388,6 +403,7 @@ impl P3WorkerPool {
     pub async fn instantiate_from(
         compiled: &WasiP3Compiled,
         worker_outbound_http: Option<&spin_factor_outbound_http::AppState>,
+        worker_outbound_redis: Option<&spin_factor_outbound_redis::AppState>,
     ) -> Result<P3Instance> {
         let mut store = Store::new(
             &compiled.engine,
@@ -396,6 +412,7 @@ impl P3WorkerPool {
                 &compiled.factors,
                 &compiled.component_id,
                 worker_outbound_http,
+                worker_outbound_redis,
             ),
         );
         let service = compiled

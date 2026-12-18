@@ -167,6 +167,15 @@ impl<T> Range<T> {
     }
 }
 
+fn max_reuse_count(range: Range<usize>) -> usize {
+    match range {
+        Range::Value(v) => v,
+        // `Range::Bounds(lo, hi)` is half-open `[lo, hi)`, so the max inclusive
+        // count is `hi - 1`.
+        Range::Bounds(lo, hi) => hi.saturating_sub(1).max(lo),
+    }
+}
+
 impl<T: SampleUniform + PartialOrd> SampleRange<T> for Range<T> {
     fn sample_single<R: Rng + ?Sized>(self, rng: &mut R) -> Result<T, rand::distr::uniform::Error> {
         match self {
@@ -234,9 +243,19 @@ fn parse_duration_range(s: &str) -> Result<Range<Duration>, String> {
     parse_range::<ParsedDuration>(s).map(|v| v.map(|v| v.0))
 }
 
+fn fast_reuse_count_override(reuse_config: InstanceReuseConfig) -> Option<usize> {
+    reuse_config
+        .fast_max_instance_reuse_count
+        .or(match reuse_config.max_instance_reuse_count {
+            Range::Value(DEFAULT_WASIP3_MAX_INSTANCE_REUSE_COUNT) => None,
+            range => Some(max_reuse_count(range)),
+        })
+}
+
 #[derive(Clone, Copy)]
 pub struct InstanceReuseConfig {
     max_instance_reuse_count: Range<usize>,
+    fast_max_instance_reuse_count: Option<usize>,
     max_instance_concurrent_reuse_count: Range<usize>,
     request_timeout: Option<Range<Duration>>,
     request_deadline: Option<Duration>,
@@ -247,6 +266,7 @@ impl Default for InstanceReuseConfig {
     fn default() -> Self {
         Self {
             max_instance_reuse_count: Range::Value(DEFAULT_WASIP3_MAX_INSTANCE_REUSE_COUNT),
+            fast_max_instance_reuse_count: None,
             max_instance_concurrent_reuse_count: Range::Value(
                 DEFAULT_WASIP3_MAX_INSTANCE_CONCURRENT_REUSE_COUNT,
             ),
@@ -268,6 +288,7 @@ impl InstanceReuseConfig {
     pub fn single_use_with_request_deadline(timeout: Duration) -> Self {
         Self {
             max_instance_reuse_count: Range::Value(1),
+            fast_max_instance_reuse_count: Some(1),
             max_instance_concurrent_reuse_count: Range::Value(1),
             request_timeout: Some(Range::Value(timeout)),
             request_deadline: Some(timeout),
@@ -304,6 +325,7 @@ impl<F: RuntimeFactors> Trigger<F> for HttpTrigger {
             max_instance_reuse_count: cli_args
                 .max_instance_reuse_count
                 .unwrap_or(Range::Value(DEFAULT_WASIP3_MAX_INSTANCE_REUSE_COUNT)),
+            fast_max_instance_reuse_count: cli_args.max_instance_reuse_count.map(max_reuse_count),
             max_instance_concurrent_reuse_count: cli_args
                 .max_instance_concurrent_reuse_count
                 .unwrap_or(Range::Value(
@@ -499,6 +521,30 @@ mod tests {
         let addr = parse_listen_addr("localhost:12345").unwrap();
         assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
         assert_eq!(addr.port(), 12345);
+    }
+
+    #[test]
+    fn max_reuse_count_uses_half_open_range_maximum() {
+        assert_eq!(max_reuse_count(Range::Value(128)), 128);
+        assert_eq!(max_reuse_count(Range::Bounds(8, 128)), 127);
+    }
+
+    #[test]
+    fn fast_reuse_count_override_only_explicit_or_nondefault_values() {
+        let default = InstanceReuseConfig::default();
+        assert_eq!(fast_reuse_count_override(default), None);
+
+        let mut explicit_128 = default;
+        explicit_128.fast_max_instance_reuse_count = Some(128);
+        assert_eq!(fast_reuse_count_override(explicit_128), Some(128));
+
+        let mut explicit_range = default;
+        explicit_range.fast_max_instance_reuse_count = Some(127);
+        assert_eq!(fast_reuse_count_override(explicit_range), Some(127));
+
+        let mut nondefault = default;
+        nondefault.max_instance_reuse_count = Range::Value(64);
+        assert_eq!(fast_reuse_count_override(nondefault), Some(64));
     }
 
     #[test]

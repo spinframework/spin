@@ -1,0 +1,18 @@
+spin_manifest_version = 2
+
+[application]
+name = "probe-variables1-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/variables"
+component = "probe-variables1"
+
+[component.probe-variables1]
+source = "../../components/target/wasm32-wasip2/release/probe_variables1.wasm"
+
+[variables]
+app_name = { default = "spin-bench" }
+
+[component.probe-variables1.variables]
+app_name = "{{ app_name }}"

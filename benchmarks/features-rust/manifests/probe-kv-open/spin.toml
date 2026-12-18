@@ -1,0 +1,13 @@
+spin_manifest_version = 2
+
+[application]
+name = "probe-kv-open-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/kv"
+component = "probe-kv-open"
+
+[component.probe-kv-open]
+source = "../../components/target/wasm32-wasip2/release/probe_kv_open.wasm"
+key_value_stores = ["default"]

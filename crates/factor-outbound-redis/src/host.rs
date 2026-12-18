@@ -78,19 +78,19 @@ impl InstanceState {
             .acquire()
             .await
             .map_err(|_| v3::Error::TooManyConnections)?;
-        if let Some(conn) = connection_cache.get(component_id, address) {
-            return Ok((conn, permit));
-        }
-        let config = AsyncConnectionConfig::new()
-            .set_dns_resolver(SpinDnsResolver(blocked_networks.clone()))
-            .set_connection_timeout(Some(REDIS_CONNECTION_TIMEOUT))
-            .set_response_timeout(Some(REDIS_CONNECTION_TIMEOUT));
-        let conn = redis::Client::open(address)
-            .map_err(|_| v3::Error::InvalidAddress)?
-            .get_multiplexed_async_connection_with_config(&config)
-            .await
-            .map_err(other_error_v3)?;
-        connection_cache.insert(component_id, address, conn.clone());
+        let conn = connection_cache
+            .get_or_connect(component_id, address, async {
+                let config = AsyncConnectionConfig::new()
+                    .set_dns_resolver(SpinDnsResolver(blocked_networks.clone()))
+                    .set_connection_timeout(Some(REDIS_CONNECTION_TIMEOUT))
+                    .set_response_timeout(Some(REDIS_CONNECTION_TIMEOUT));
+                redis::Client::open(address)
+                    .map_err(|_| v3::Error::InvalidAddress)?
+                    .get_multiplexed_async_connection_with_config(&config)
+                    .await
+                    .map_err(other_error_v3)
+            })
+            .await?;
         Ok((conn, permit))
     }
 
@@ -101,9 +101,7 @@ impl InstanceState {
         self.connections
             .get(connection.rep())
             .map(|(conn, addr, _permit)| (conn.clone(), addr.clone()))
-            .ok_or(v2::Error::Other(
-                "could not find connection for resource".into(),
-            ))
+            .ok_or_else(|| v2::Error::Other("could not find connection for resource".into()))
     }
 
     fn get_conn_v3(
@@ -113,9 +111,7 @@ impl InstanceState {
         self.connections
             .get(connection.rep())
             .map(|(conn, addr, _permit)| (conn.clone(), addr.clone()))
-            .ok_or(v3::Error::Other(
-                "could not find connection for resource".into(),
-            ))
+            .ok_or_else(|| v3::Error::Other("could not find connection for resource".into()))
     }
 }
 

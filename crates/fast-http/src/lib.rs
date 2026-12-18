@@ -98,16 +98,13 @@ impl FastHttpServer {
 
         let mut compiled_map = HashMap::with_capacity(cfg.components.len());
         for spec in cfg.components {
-            let mut pool_cfg = ComponentPoolConfig {
+            let pool_cfg = ComponentPoolConfig {
                 id: spec.id.clone(),
                 env: spec.env,
                 allowed_outbound_hosts: spec.allowed_outbound_hosts,
                 request_timeout: cfg.request_timeout,
                 ..ComponentPoolConfig::default()
             };
-            if let Some(reuse) = cfg.max_reuse_count {
-                pool_cfg.max_reuse_count = reuse;
-            }
 
             let has_networking =
                 cfg.outbound_networking_app_state.is_some() && cfg.variables_app_state.is_some();
@@ -127,7 +124,8 @@ impl FastHttpServer {
                     needs_async = analyzed.needs_async,
                     "spin-fast-http: component eligible for blazingly-fast core engine"
                 );
-                let compiled = CompiledComponent::compile(&analyzed, pool_cfg)?;
+                let compiled =
+                    CompiledComponent::compile(&analyzed, pool_cfg.for_core(cfg.max_reuse_count))?;
                 compiled_map.insert(spec.id, CompiledEntry::Core(compiled));
             } else if is_eligible_wasip3_component_with_factors(&spec.wasm_bytes, factor_flags)? {
                 tracing::info!(
@@ -142,7 +140,7 @@ impl FastHttpServer {
                     outbound_http = factor_flags.outbound_http,
                     "spin-fast-http: component eligible for blazingly-fast WASIp3 engine"
                 );
-                let mut p3_pool_cfg = pool_cfg;
+                let mut p3_pool_cfg = pool_cfg.for_wasip3(cfg.max_reuse_count);
                 p3_pool_cfg.request_timeout =
                     match (cfg.request_timeout, cfg.wasip3_request_timeout) {
                         (Some(a), Some(b)) => Some(a.min(b)),

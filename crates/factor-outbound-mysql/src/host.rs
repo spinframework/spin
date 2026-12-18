@@ -19,36 +19,48 @@ use crate::{InstanceState, InstanceStateInner, MysqlFactorData};
 
 impl<C: Client> InstanceStateInner<C> {
     async fn open_connection(
-        &mut self,
+        state: &Mutex<Self>,
         address: &str,
         permit: ConnectionPermit,
     ) -> Result<u32, v2::Error> {
+        // Other calls on this instance must be able to drop connections while
+        // this one waits for a free slot in the pool.
+        let (allowed_hosts, pools) = {
+            let state = state.lock().await;
+            state.otel.reparent_tracing_span();
+            (state.allowed_hosts.clone(), state.pools.clone())
+        };
         spin_factor_outbound_networking::record_address_fields(address);
 
-        if !self.is_address_allowed(address).await.map_err(|e| {
-            // The allow-list check infrastructure itself failed; that's a
-            // host problem, not anything the guest did wrong.
-            let err = v2::Error::Other(e.to_string());
-            traces::mark_as_error(&err, Some(Blame::Host));
-            err
-        })? {
+        if !allowed_hosts
+            .check_url(address, "mysql")
+            .await
+            .map_err(|e| {
+                // The allow-list check infrastructure itself failed; that's a
+                // host problem, not anything the guest did wrong.
+                let err = v2::Error::Other(e.to_string());
+                traces::mark_as_error(&err, Some(Blame::Host));
+                err
+            })?
+        {
             // The check succeeded but returned false: the guest supplied an
             // address that isn't on the allow list.
             let err = v2::Error::ConnectionFailed(format!("address {address} is not permitted"));
             traces::mark_as_error(&err, Some(Blame::Guest));
             return Err(err);
         }
-        let client = C::build_client_pooled(address, &self.pools)
+        let client = C::build_client_pooled(address, &pools).await.map_err(|e| {
+            // The guest supplies the address and credentials; connection
+            // failures (wrong password, TLS error, unreachable host, etc.)
+            // are the guest's problem.
+            let err = v2::Error::ConnectionFailed(format!("{e:?}"));
+            traces::mark_as_error(&err, Some(Blame::Guest));
+            err
+        })?;
+        state
+            .lock()
             .await
-            .map_err(|e| {
-                // The guest supplies the address and credentials; connection
-                // failures (wrong password, TLS error, unreachable host, etc.)
-                // are the guest's problem.
-                let err = v2::Error::ConnectionFailed(format!("{e:?}"));
-                traces::mark_as_error(&err, Some(Blame::Guest));
-                err
-            })?;
-        self.connections
+            .connections
             .push((Arc::new(Mutex::new(client)), permit))
             .map_err(|_| {
                 // The guest exceeded the host-imposed connection limit.
@@ -69,10 +81,6 @@ impl<C: Client> InstanceStateInner<C> {
                 traces::mark_as_error(&err, Some(Blame::Host));
                 err
             })
-    }
-
-    async fn is_address_allowed(&self, address: &str) -> Result<bool> {
-        self.allowed_hosts.check_url(address, "mysql").await
     }
 }
 
@@ -110,10 +118,8 @@ impl<C: Client, T> v3::HostConnectionWithStore<T> for MysqlFactorData<C> {
             .acquire()
             .await
             .map_err(|_| v3::Error::ConnectionFailed("too many connections".into()))?;
-        let mut state = state_arc.lock().await;
-        state.otel.reparent_tracing_span();
         Ok(Resource::new_own(
-            state.open_connection(&address, permit).await?,
+            InstanceStateInner::open_connection(&state_arc, &address, permit).await?,
         ))
     }
 
@@ -188,10 +194,7 @@ impl<C: Client> v2::HostConnection for InstanceState<C> {
             .acquire()
             .await
             .map_err(|_| v2::Error::ConnectionFailed("too many connections".into()))?;
-        let mut state = self.inner.lock().await;
-        state.otel.reparent_tracing_span();
-        state
-            .open_connection(&address, permit)
+        InstanceStateInner::open_connection(&self.inner, &address, permit)
             .await
             .map(Resource::new_own)
     }
@@ -255,10 +258,9 @@ macro_rules! delegate {
             .acquire()
             .await
             .map_err(|_| v2::Error::ConnectionFailed("too many connections".into()))?;
-        let connection = {
-            let mut state = $self.inner.lock().await;
-            Resource::new_own(state.open_connection(&$address, permit).await?)
-        };
+        let connection = Resource::new_own(
+            InstanceStateInner::open_connection(&$self.inner, &$address, permit).await?
+        );
         // v1 has no persistent connections, so remove the table entry immediately
         // after the call to release the semaphore permit.
         let rep = connection.rep();
@@ -320,4 +322,37 @@ fn track_db_error_on_span(err: v2::Error) -> v2::Error {
     };
     traces::mark_as_error(&err, Some(blame));
     err
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::FutureExt;
+    use spin_factor_outbound_networking::{
+        ConnectionSemaphore,
+        config::allowed_hosts::{AllowedHostsConfig, OutboundAllowedHosts},
+    };
+
+    #[tokio::test]
+    async fn pending_mysql_handshake_does_not_block_connection_drop() {
+        let app = crate::AppState {
+            semaphore: ConnectionSemaphore::new(None, None, "mysql", "test".into(), None),
+            pools: Default::default(),
+        };
+        let allowed = async { Ok(Arc::new(AllowedHostsConfig::All)) }
+            .boxed()
+            .shared();
+        let state = app.build_instance_state(OutboundAllowedHosts::new(allowed, None, false));
+        // Keep the TCP endpoint open without sending a MySQL greeting.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("mysql://{}/test", listener.local_addr().unwrap());
+        let permit = state.semaphore.acquire().await.unwrap();
+        let mut open = std::pin::pin!(InstanceStateInner::open_connection(
+            &state.inner,
+            &address,
+            permit
+        ));
+        assert!(futures::poll!(&mut open).is_pending());
+        assert!(state.inner.try_lock().is_ok());
+    }
 }

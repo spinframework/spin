@@ -423,20 +423,33 @@ fn build_opts(address: &str) -> Result<Opts, mysql_async::Error> {
     let has_pool_param = url
         .query_pairs()
         .any(|(k, _)| k == "pool_min" || k == "pool_max");
+    let has_inactive_ttl_param = url
+        .query_pairs()
+        .any(|(k, _)| k == "inactive_connection_ttl");
     let opts: Opts = cleaned_url.as_str().try_into()?;
-    let mut builder = OptsBuilder::from_opts(opts)
+    let mut pool_opts = opts.pool_opts().clone();
+    if !has_pool_param {
+        pool_opts = pool_opts.with_constraints(
+            mysql_async::PoolConstraints::new(16, 64).expect("valid MySQL pool constraints"),
+        );
+    }
+    if !has_inactive_ttl_param {
+        // With the upstream default TTL of zero, `mysql_async` immediately
+        // discards every idle connection above the lower pool bound. Under a
+        // concurrent workload that constantly creates and closes TCP sessions.
+        // Retain connections up to the configured upper bound like native
+        // database pools do, while preserving an explicit guest override.
+        pool_opts = pool_opts.with_inactive_connection_ttl(Duration::from_secs(60));
+    }
+    let builder = OptsBuilder::from_opts(opts)
         .ssl_opts(if use_ssl {
             Some(SslOpts::default())
         } else {
             None
         })
         .prefer_socket(false)
-        .socket(None::<String>);
-    if !has_pool_param {
-        builder = builder.pool_opts(mysql_async::PoolOpts::new().with_constraints(
-            mysql_async::PoolConstraints::new(16, 64).expect("valid MySQL pool constraints"),
-        ));
-    }
+        .socket(None::<String>)
+        .pool_opts(pool_opts);
     Ok(builder.into())
 }
 
@@ -489,10 +502,41 @@ mod test {
     }
 
     #[test]
+    fn test_mysql_pool_reset_defaults_on_but_can_be_overridden() {
+        assert!(
+            build_opts("mysql://myuser:password@127.0.0.1/db")
+                .unwrap()
+                .pool_opts()
+                .reset_connection()
+        );
+        assert!(
+            !build_opts("mysql://myuser:password@127.0.0.1/db?reset_connection=false")
+                .unwrap()
+                .pool_opts()
+                .reset_connection()
+        );
+    }
+
+    #[test]
     fn test_mysql_address_with_bad_opt_is_error() {
         // the obvious way to parse a MySQL URL can panic, so regression test to
         // remind us to do it the non-obvious way
         let address = "mysql://myuser:password@127.0.0.1/db?SsLmOdE=VERIFY_CA&pool_max=10&honk=paarp&nonsense=twaddle";
         build_opts(address).expect_err("error should have errored");
+    }
+    #[test]
+    fn test_mysql_pool_inactive_ttl_defaults_on_but_can_be_overridden() {
+        let default = build_opts("mysql://myuser:password@127.0.0.1/db").unwrap();
+        assert_eq!(
+            default.pool_opts().inactive_connection_ttl(),
+            Duration::from_secs(60)
+        );
+
+        let explicit =
+            build_opts("mysql://myuser:password@127.0.0.1/db?inactive_connection_ttl=0").unwrap();
+        assert_eq!(
+            explicit.pool_opts().inactive_connection_ttl(),
+            Duration::ZERO
+        );
     }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "probe_variables1"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+http.workspace = true
+spin-sdk.workspace = true
+
+[lib]
+crate-type = ["cdylib"]

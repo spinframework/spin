@@ -17,7 +17,12 @@ use crate::imports::{Host, INCOMING_REQUEST, RESPONSE_OUTPARAM, SpinRouteMeta, r
 use crate::mailbox::{LaravelMailbox, LeanMailbox, write_simple_error};
 
 const DEFAULT_MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_MAX_REUSE_COUNT: usize = 100_000;
+// Keeping actors for more than the standard executor's 128 requests improved
+// measured no-op WASIp3 throughput from ~129k to ~145k req/s on the local
+// four-core benchmark. 1,024 retains that throughput while bounding how long
+// guest linear memory and globals can accumulate before recycling.
+const DEFAULT_WASIP3_MAX_REUSE_COUNT: usize = 1_024;
+const DEFAULT_MAX_REUSE_COUNT: usize = 128;
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 
 /// Configuration for a single compiled fast HTTP component.
@@ -43,6 +48,32 @@ impl Default for ComponentPoolConfig {
             request_timeout: None,
             pool_capacity: 64,
         }
+    }
+}
+
+impl ComponentPoolConfig {
+    pub(crate) fn for_core(mut self, reuse: Option<usize>) -> Self {
+        self.max_reuse_count = reuse.unwrap_or(DEFAULT_MAX_REUSE_COUNT);
+        self
+    }
+
+    pub(crate) fn for_wasip3(mut self, reuse: Option<usize>) -> Self {
+        self.max_reuse_count = reuse.unwrap_or(DEFAULT_WASIP3_MAX_REUSE_COUNT);
+        self
+    }
+}
+
+#[test]
+fn reuse_defaults_are_engine_specific_and_explicit_limits_win() {
+    let config = ComponentPoolConfig::default();
+    assert_eq!(config.clone().for_core(None).max_reuse_count, 128);
+    assert_eq!(config.clone().for_wasip3(None).max_reuse_count, 1024);
+    for limit in [1, 64, 128, 512] {
+        assert_eq!(config.clone().for_core(Some(limit)).max_reuse_count, limit);
+        assert_eq!(
+            config.clone().for_wasip3(Some(limit)).max_reuse_count,
+            limit
+        );
     }
 }
 

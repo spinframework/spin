@@ -1,0 +1,13 @@
+spin_manifest_version = 2
+
+[application]
+name = "probe-redis-open-bench"
+version = "0.1.0"
+
+[[trigger.http]]
+route = "/redis"
+component = "probe-redis-open"
+
+[component.probe-redis-open]
+source = "../../components/target/wasm32-wasip2/release/probe_redis_open.wasm"
+allowed_outbound_hosts = ["redis://127.0.0.1:56379"]

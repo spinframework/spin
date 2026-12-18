@@ -47,8 +47,12 @@ fn main() {
             // If RUSTFLAGS was set it'll be passed to this build script through
             // this variable but since we're cross-compiling to wasm we almost
             // surely don't want this to get picked up, so remove this from the
-            // destination flags.
-            .env_remove("CARGO_ENCODED_RUSTFLAGS");
+            // destination flags. Likewise, don't inherit an outer clippy
+            // invocation's wrapper or lint arguments into the nested cargo build.
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CLIPPY_ARGS");
         eprintln!("running: {cargo:?}");
         let status = cargo.status().expect("`cargo build` failed");
         assert!(status.success(), "{status:?}");

@@ -64,6 +64,14 @@ Same 4vCPU vs 4vCPU harness (`oha -z 5s -c 64`, 100% HTTP 200; Redis trigger: 10
 | **Outbound HTTP** (`GET /outbound-http`) | 96.7k req/s | 1.70k req/s | 1.70k req/s *(fallback)* | **31.4k req/s** *(per-worker `HttpClients`)* | **18.5x** |
 | **Redis Trigger** (`bench:trigger`, 10k msgs) | — | 3.42k msg/s | 3.42k msg/s *(serial)* | **21.1k msg/s** *(cached + concurrent)* | **6.18x** |
 
+### Runtime behavior and settings
+
+Fast WASIp3 HTTP actors handle up to 1,024 requests before recycling. Fast WASIp2, Mailbox and the standard HTTP executor default to 128. Use `--max-instance-reuse-count` to override these limits. Guest linear memory and globals persist between calls on a reused instance.
+
+WASIp3 Redis actors handle up to `SPIN_REDIS_MAX_INSTANCE_REUSE_COUNT` messages (default 128). Set it to `1` for a fresh instance per message. All subscribers share the Wasmtime store budget and an idle cache capped by `SPIN_REDIS_MAX_IDLE_ACTORS` (default 64). After a successful return, Spin drives pending guest tasks in the message's consumer span before caching the actor. `SPIN_REDIS_ACTOR_IDLE_TIMEOUT_SECS` (default 60) limits this drain; a timeout logs an error and retires the actor. Once idle, actors expire after the same interval or sooner if another component needs the slot.
+
+PostgreSQL uses safe `deadpool_postgres::RecyclingMethod::Clean` connection recycling by default. Operators can explicitly opt into lower-latency unchecked reuse with `SPIN_OUTBOUND_PG_FAST_RECYCLING=1`. MySQL keeps `mysql_async`'s reset-on-checkout behavior by default; a datasource URL may explicitly opt out with `reset_connection=false`.
+
 ## Getting started
 
 See the [Install Spin](https://spinframework.dev/install) page of the [Spin documentation](https://spinframework.dev) for a detailed
@@ -176,4 +184,3 @@ You can find the contributing guide [here](https://spinframework.dev/contributin
 Follow us on Twitter: [@spinframework](https://twitter.com/spinframework)
 
 You can join the Spin community in the [Spin CNCF Slack channel](https://cloud-native.slack.com/archives/C089NJ9G1V0) where you can ask questions, get help, and show off the cool things you are doing with Spin!
-

@@ -2,7 +2,7 @@ use http::{Request as HttpRequest, Response};
 use spin_sdk::http::{IntoResponse, Request, body::IncomingBodyExt};
 use spin_sdk::http_service;
 
-const UPSTREAM_URL: &str = "http://127.0.0.1:39409/ping";
+const UPSTREAM_URL: &str = "http://127.0.0.1:62109/ping";
 
 #[http_service]
 async fn handle(_req: Request) -> impl IntoResponse {

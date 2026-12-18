@@ -9,4 +9,4 @@ crate-type = ["cdylib"]
 [dependencies]
 anyhow = "1"
 bytes = "1"
-wit-bindgen = "0.54"
+wit-bindgen = { version = "0.54", features = ["async-spawn"] }

@@ -3,7 +3,7 @@ use spin_sdk::http::{IntoResponse, Request};
 use spin_sdk::http_service;
 use spin_sdk::mysql::Connection;
 
-const MYSQL_URL: &str = "mysql://bench:bench@127.0.0.1:53306/bench";
+const MYSQL_URL: &str = "mysql://bench:bench@127.0.0.1:53306/bench?reset_connection=false";
 
 fn render_todos_json(rows: &[(i64, String, bool, String)]) -> String {
     let mut out = String::with_capacity(1024);

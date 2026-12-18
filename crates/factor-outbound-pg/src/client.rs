@@ -21,6 +21,16 @@ use crate::types::{convert_data_type, convert_entry, to_sql_parameter, to_sql_pa
 const CONNECTION_POOL_SIZE: usize = 64;
 /// Max addresses for which to keep pools in cache.
 const CONNECTION_POOL_CACHE_CAPACITY: u64 = 16;
+const FAST_RECYCLING_ENV: &str = "SPIN_OUTBOUND_PG_FAST_RECYCLING";
+
+fn fast_recycling_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 
 /// A factory object for Postgres clients. This abstracts
 /// details of client creation such as pooling.
@@ -111,9 +121,17 @@ fn create_connection_pool(
     // but it redacts the password!
     tracing::debug!("Build new connection: {config:?}");
 
-    let mgr_config = deadpool_postgres::ManagerConfig {
-        recycling_method: deadpool_postgres::RecyclingMethod::Clean,
-    };
+    // Keep upstream's `Clean` session reset as the safe default because pools are
+    // shared by later borrowers; operators must explicitly opt into `Fast`.
+    let recycling_method =
+        if fast_recycling_enabled(std::env::var(FAST_RECYCLING_ENV).ok().as_deref()) {
+            // Explicit operator opt-in for latency-sensitive workloads. Unlike
+            // `Clean`, this does not clear session state between borrowers.
+            deadpool_postgres::RecyclingMethod::Fast
+        } else {
+            deadpool_postgres::RecyclingMethod::Clean
+        };
+    let mgr_config = deadpool_postgres::ManagerConfig { recycling_method };
 
     let mgr = if config.get_ssl_mode() == SslMode::Disable {
         deadpool_postgres::Manager::from_config(config, NoTls, mgr_config)
@@ -477,5 +495,21 @@ impl std::fmt::Debug for ArcError {
 impl std::fmt::Display for ArcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_recycling_requires_explicit_truthy_opt_in() {
+        assert!(!fast_recycling_enabled(None));
+        assert!(!fast_recycling_enabled(Some("0")));
+        assert!(!fast_recycling_enabled(Some("false")));
+        assert!(fast_recycling_enabled(Some("1")));
+        assert!(fast_recycling_enabled(Some("true")));
+        assert!(fast_recycling_enabled(Some(" yes ")));
+        assert!(fast_recycling_enabled(Some("ON")));
     }
 }

@@ -204,11 +204,11 @@ impl<F: RuntimeFactors> HttpServer<F> {
                 // `Range::Bounds(lo, hi)` is half-open `[lo, hi)`, so clamp strictly below `hi`.
                 crate::Range::Bounds(lo, hi) => hi.saturating_sub(Duration::from_nanos(1)).max(lo),
             }),
-            max_instance_reuse_count: Some(match reuse_config.max_instance_reuse_count {
-                crate::Range::Value(v) => v,
-                // `Range::Bounds(lo, hi)` is half-open `[lo, hi)`, so the max inclusive count is `hi - 1`.
-                crate::Range::Bounds(lo, hi) => hi.saturating_sub(1).max(lo),
-            }),
+            // The standard executor's conservative reuse default protects against
+            // unbounded guest memory growth. The fast engine is explicitly built
+            // around long-lived actors and has its own higher default, so only
+            // override it when the user supplied a non-default reuse count.
+            max_instance_reuse_count: crate::fast_reuse_count_override(reuse_config),
         })
     }
 
