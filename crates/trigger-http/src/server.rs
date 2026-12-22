@@ -733,10 +733,35 @@ fn set_req_uri(req: &mut Request<Body>, scheme: Scheme) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn expiration_deadline(
+    idle_timeout: Duration,
+    deadline: Option<Instant>,
+    status: WorkerStatus,
+    start: Instant,
+) -> Option<Instant> {
+    let timeout = match status {
+        WorkerStatus::Idle => idle_timeout,
+        WorkerStatus::Requests | WorkerStatus::PostReturn => Duration::MAX,
+    };
+
+    start
+        .checked_add(timeout)
+        .map(|v| {
+            if let Some(mine) = deadline
+                && mine < v
+            {
+                mine
+            } else {
+                v
+            }
+        })
+        .or(deadline)
+}
+
 pin_project! {
     pub(crate) struct HttpWorkerExpiration {
         idle_timeout: Duration,
-        request_timeout: Duration,
+        deadline: Option<Instant>,
         #[pin]
         sleep: tokio::time::Sleep,
     }
@@ -751,15 +776,7 @@ impl WorkerExpiration for HttpWorkerExpiration {
     ) -> Poll<()> {
         let mut me = self.project();
 
-        let timeout = match status {
-            WorkerStatus::Idle => *me.idle_timeout,
-            // TODO: add a dedicated `post_return_timeout` config setting
-            // instead of reusing `request_timeout` for
-            // `WorkerStatus::PostReturn` here
-            WorkerStatus::Requests | WorkerStatus::PostReturn => *me.request_timeout,
-        };
-
-        if let Some(deadline) = start.checked_add(timeout) {
+        if let Some(deadline) = expiration_deadline(*me.idle_timeout, *me.deadline, status, start) {
             let deadline = deadline.into();
             if deadline != me.sleep.deadline() {
                 me.sleep.as_mut().reset(deadline);
@@ -771,8 +788,26 @@ impl WorkerExpiration for HttpWorkerExpiration {
     }
 }
 
+fn should_accept_request(
+    now: Instant,
+    accept_deadline: Option<Instant>,
+    max_instance_reuse_count: usize,
+    max_instance_concurrent_reuse_count: usize,
+    concurrent_count: usize,
+    total_count: usize,
+) -> ShouldAccept {
+    if total_count >= max_instance_reuse_count || accept_deadline.is_some_and(|v| now >= v) {
+        ShouldAccept::Never
+    } else if concurrent_count >= max_instance_concurrent_reuse_count {
+        ShouldAccept::No
+    } else {
+        ShouldAccept::Yes
+    }
+}
+
 pub(crate) struct HttpWorkerState<F: RuntimeFactors> {
     request_timeout: Duration,
+    accept_deadline: Option<Instant>,
     max_instance_reuse_count: usize,
     max_instance_concurrent_reuse_count: usize,
     _phantom: PhantomData<F>,
@@ -783,13 +818,14 @@ impl<F: RuntimeFactors> WorkerState for HttpWorkerState<F> {
     type RequestData = ();
 
     fn should_accept_request(&self, concurrent_count: usize, total_count: usize) -> ShouldAccept {
-        if total_count >= self.max_instance_reuse_count {
-            ShouldAccept::Never
-        } else if concurrent_count >= self.max_instance_concurrent_reuse_count {
-            ShouldAccept::No
-        } else {
-            ShouldAccept::Yes
-        }
+        should_accept_request(
+            Instant::now(),
+            self.accept_deadline,
+            self.max_instance_reuse_count,
+            self.max_instance_concurrent_reuse_count,
+            concurrent_count,
+            total_count,
+        )
     }
 
     fn on_request_start(
@@ -853,11 +889,19 @@ impl<F: RuntimeFactors> HandlerState for HttpHandlerState<F> {
 
         let proxy = Proxy::P3(Service::new(&mut store, &instance).unwrap());
 
-        let request_timeout = self
+        let instance_timeout = self
             .reuse_config
-            .request_timeout
+            .instance_timeout
             .map(|range| rand::rng().random_range(range))
             .unwrap_or(Duration::MAX);
+
+        let instance_grace_period = self
+            .reuse_config
+            .instance_grace_period
+            .map(|range| rand::rng().random_range(range))
+            .unwrap_or(Duration::MAX);
+
+        let now = Instant::now();
 
         Ok(Instance {
             store,
@@ -870,11 +914,12 @@ impl<F: RuntimeFactors> HandlerState for HttpHandlerState<F> {
             },
             expiration: HttpWorkerExpiration {
                 idle_timeout: rand::rng().random_range(self.reuse_config.idle_instance_timeout),
-                request_timeout,
+                deadline: now.checked_add(instance_timeout.saturating_add(instance_grace_period)),
                 sleep: tokio::time::sleep(Duration::MAX),
             },
             state: HttpWorkerState {
-                request_timeout,
+                request_timeout: instance_timeout,
+                accept_deadline: now.checked_add(instance_timeout),
                 max_instance_reuse_count: rand::rng()
                     .random_range(self.reuse_config.max_instance_reuse_count),
                 max_instance_concurrent_reuse_count: rand::rng()
@@ -889,4 +934,124 @@ impl<F: RuntimeFactors> HandlerState for HttpHandlerState<F> {
 /// (e.g. if the connection is reset that is *not* fatal to the server)
 fn can_continue_after(error: &std::io::Error) -> bool {
     error.kind() == ErrorKind::ConnectionReset || error.kind() == ErrorKind::ConnectionAborted
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn expiration_deadline() {
+        let now = Instant::now();
+
+        for status in [WorkerStatus::Requests, WorkerStatus::PostReturn] {
+            let deadline = now.checked_add(Duration::from_secs(5));
+            for idle_timeout in [Duration::from_secs(1), Duration::from_secs(10)] {
+                assert_eq!(
+                    deadline,
+                    super::expiration_deadline(idle_timeout, deadline, status, now),
+                    "Should use `deadline` as deadline",
+                );
+
+                assert_eq!(
+                    None,
+                    super::expiration_deadline(idle_timeout, None, status, now),
+                    "Should be no deadline",
+                );
+            }
+        }
+
+        let idle_timeout = Duration::from_secs(1);
+        for deadline in [now.checked_add(Duration::from_secs(5)), None] {
+            assert_eq!(
+                now.checked_add(idle_timeout),
+                super::expiration_deadline(idle_timeout, deadline, WorkerStatus::Idle, now),
+                "Should use `idle_timeout` to determine deadline",
+            );
+        }
+
+        let idle_timeout = Duration::from_secs(10);
+        let deadline = now.checked_add(Duration::from_secs(5));
+        assert_eq!(
+            deadline,
+            super::expiration_deadline(idle_timeout, deadline, WorkerStatus::Idle, now),
+            "Should use `deadline` as deadline since it's sooner than `idle_timeout`",
+        );
+    }
+
+    #[test]
+    fn should_accept_request() {
+        let now = Instant::now();
+
+        assert!(
+            matches!(
+                super::should_accept_request(
+                    now,
+                    now.checked_add(Duration::from_secs(1)),
+                    2,
+                    1,
+                    0,
+                    0
+                ),
+                ShouldAccept::Yes,
+            ),
+            "Should accept when no counts or deadline reached",
+        );
+        assert!(
+            matches!(
+                super::should_accept_request(
+                    now,
+                    now.checked_add(Duration::from_secs(1)),
+                    2,
+                    1,
+                    1,
+                    0
+                ),
+                ShouldAccept::No
+            ),
+            "Should not accept when concurrent limit reached",
+        );
+        assert!(
+            matches!(
+                super::should_accept_request(
+                    now,
+                    now.checked_add(Duration::from_secs(1)),
+                    2,
+                    1,
+                    1,
+                    2
+                ),
+                ShouldAccept::Never
+            ),
+            "Should never accept when total limit reached",
+        );
+        assert!(
+            matches!(
+                super::should_accept_request(
+                    now.checked_add(Duration::from_secs(1)).unwrap(),
+                    now.checked_add(Duration::from_secs(1)),
+                    2,
+                    1,
+                    0,
+                    0
+                ),
+                ShouldAccept::Never
+            ),
+            "Should never accept when deadline reached",
+        );
+        assert!(
+            matches!(
+                super::should_accept_request(
+                    now.checked_add(Duration::from_secs(2)).unwrap(),
+                    now.checked_add(Duration::from_secs(1)),
+                    2,
+                    1,
+                    0,
+                    0
+                ),
+                ShouldAccept::Never
+            ),
+            "Should never accept when deadline exceeded",
+        );
+    }
 }
