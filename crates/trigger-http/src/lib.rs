@@ -41,7 +41,8 @@ pub(crate) use wasmtime_wasi_http::p2::body::HyperIncomingBody as Body;
 
 const DEFAULT_WASIP3_MAX_INSTANCE_REUSE_COUNT: usize = 128;
 const DEFAULT_WASIP3_MAX_INSTANCE_CONCURRENT_REUSE_COUNT: usize = 16;
-const DEFAULT_REQUEST_TIMEOUT: Option<Range<Duration>> = None;
+const DEFAULT_INSTANCE_TIMEOUT: Option<Range<Duration>> = None;
+const DEFAULT_INSTANCE_GRACE_PERIOD: Option<Range<Duration>> = None;
 const DEFAULT_IDLE_INSTANCE_TIMEOUT: Range<Duration> = Range::Value(Duration::from_secs(1));
 
 /// The format in which to print startup route information.
@@ -86,7 +87,7 @@ pub struct CliArgs {
     pub format: OutputFormat,
 
     /// Maximum number of requests to send to a single component instance before
-    /// dropping it.
+    /// it becomes ineligible to accept any more.
     ///
     /// This defaults to 1 for WASIp2 components and 128 for WASIp3 components.
     /// As of this writing, setting it to more than 1 will have no effect for
@@ -111,7 +112,43 @@ pub struct CliArgs {
     #[clap(long, value_parser = parse_usize_range)]
     pub max_instance_concurrent_reuse_count: Option<Range<usize>>,
 
-    /// Request timeout to enforce.
+    /// Instance timeout to enforce.
+    ///
+    /// This determines how long to allow a guest component instance to run
+    /// before it becomes ineligible to accept any more requests.  If the
+    /// instance still has tasks running when this timeout is reached, it will
+    /// be allowed up to `instance_grace_period` to finish those tasks before it
+    /// is disposed.
+    ///
+    /// This may be used as a request timeout by also setting
+    /// `max_instance_reuse_count` to 1 to disable instance reuse, and
+    /// optionally setting `instance_grace_period` to 0s to ensure the instance
+    /// is disposed promptly.
+    ///
+    /// By default, no timeout is set.
+    ///
+    /// As of this writing, this only affects WASIp3 components.
+    ///
+    /// A number with no suffix or with an `s` suffix is interpreted as seconds;
+    /// other accepted suffixes include `ms` (milliseconds), `us` or `μs`
+    /// (microseconds), and `ns` (nanoseconds).
+    ///
+    /// This may be specified either as a single time value or as a range,
+    /// e.g. 1..8s.  If it's a range, a value will be selected from that range
+    /// at random for each new instance.
+    #[clap(long, value_parser = parse_duration_range, visible_alias = "request-timeout")]
+    pub instance_timeout: Option<Range<Duration>>,
+
+    /// Instance grace period to enforce.
+    ///
+    /// Once an instance becomes ineligible to accept further requests (because
+    /// it has reached either `max_instance_reuse_count` or `instance_timeout`),
+    /// it will be allowed to continue running any outstanding tasks (streaming
+    /// response bodies, doing post-response background work, etc.) up to this
+    /// amount of time before it is disposed.
+    ///
+    /// By default, no limit is applied (i.e. the instance make take as long as
+    /// it needs to complete outstanding tasks).
     ///
     /// As of this writing, this only affects WASIp3 components.
     ///
@@ -123,7 +160,7 @@ pub struct CliArgs {
     /// e.g. 1..8s.  If it's a range, a value will be selected from that range
     /// at random for each new instance.
     #[clap(long, value_parser = parse_duration_range)]
-    pub request_timeout: Option<Range<Duration>>,
+    pub instance_grace_period: Option<Range<Duration>>,
 
     /// Time to hold an idle component instance for possible reuse before
     /// dropping it.
@@ -238,9 +275,10 @@ fn parse_duration_range(s: &str) -> Result<Range<Duration>, String> {
 pub struct InstanceReuseConfig {
     max_instance_reuse_count: Range<usize>,
     max_instance_concurrent_reuse_count: Range<usize>,
-    request_timeout: Option<Range<Duration>>,
-    request_deadline: Option<Duration>,
+    instance_timeout: Option<Range<Duration>>,
+    instance_grace_period: Option<Range<Duration>>,
     idle_instance_timeout: Range<Duration>,
+    request_deadline: Option<Duration>,
 }
 
 impl Default for InstanceReuseConfig {
@@ -250,7 +288,8 @@ impl Default for InstanceReuseConfig {
             max_instance_concurrent_reuse_count: Range::Value(
                 DEFAULT_WASIP3_MAX_INSTANCE_CONCURRENT_REUSE_COUNT,
             ),
-            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            instance_timeout: DEFAULT_INSTANCE_TIMEOUT,
+            instance_grace_period: DEFAULT_INSTANCE_GRACE_PERIOD,
             request_deadline: None,
             idle_instance_timeout: DEFAULT_IDLE_INSTANCE_TIMEOUT,
         }
@@ -269,7 +308,8 @@ impl InstanceReuseConfig {
         Self {
             max_instance_reuse_count: Range::Value(1),
             max_instance_concurrent_reuse_count: Range::Value(1),
-            request_timeout: Some(Range::Value(timeout)),
+            instance_timeout: Some(Range::Value(timeout)),
+            instance_grace_period: Some(Range::Value(timeout)),
             request_deadline: Some(timeout),
             idle_instance_timeout: DEFAULT_IDLE_INSTANCE_TIMEOUT,
         }
@@ -309,9 +349,10 @@ impl<F: RuntimeFactors> Trigger<F> for HttpTrigger {
                 .unwrap_or(Range::Value(
                     DEFAULT_WASIP3_MAX_INSTANCE_CONCURRENT_REUSE_COUNT,
                 )),
-            request_timeout: cli_args.request_timeout,
-            request_deadline: None,
+            instance_timeout: cli_args.instance_timeout,
+            instance_grace_period: cli_args.instance_grace_period,
             idle_instance_timeout: cli_args.idle_instance_timeout,
+            request_deadline: None,
         };
 
         Self::new(
@@ -511,7 +552,10 @@ mod tests {
             config.max_instance_concurrent_reuse_count,
             Range::Value(1)
         ));
-        assert!(matches!(config.request_timeout, Some(Range::Value(value)) if value == timeout));
+        assert!(matches!(config.instance_timeout, Some(Range::Value(value)) if value == timeout));
+        assert!(
+            matches!(config.instance_grace_period, Some(Range::Value(value)) if value == timeout)
+        );
         assert_eq!(config.request_deadline, Some(timeout));
     }
 }
