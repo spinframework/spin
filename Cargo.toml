@@ -12,7 +12,7 @@ edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
 homepage = "https://spinframework.dev"
 repository = "https://github.com/spinframework/spin"
-rust-version = "1.96"
+rust-version = "1.97"
 
 [dependencies]
 anyhow = { workspace = true }
@@ -205,9 +205,9 @@ wac-types = "0.12.1"
 wasm-pkg-client = "0.11"
 wasm-pkg-common = "0.11"
 # Dependencies from bytecodealliance/wasmtime
-wasmtime = "51.0.1"
-wasmtime-wasi = { version = "51.0.1", features = ["p3"] }
-wasmtime-wasi-http = { version = "51.0.1", features = ["p3", "component-model-async"] }
+wasmtime = "51.0.2"
+wasmtime-wasi = { version = "51.0.2", features = ["p3"] }
+wasmtime-wasi-http = { version = "51.0.2", features = ["p3", "component-model-async"] }
 # Dependencies from bytecodealliance/wasm-tools
 wasm-encoder = "0.263.0"
 wasm-metadata = "0.263.0"
