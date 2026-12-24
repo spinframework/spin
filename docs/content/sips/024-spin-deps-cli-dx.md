@@ -310,7 +310,7 @@ Added middleware 'ensure-admin' to the trigger for route '/admin/...'
 
 ## Resulting Manifest Entries
 
-The command produces entries in `spin.toml` matching the schema defined in [SIP 020](docs/content/sips/020-component-dependencies.md) and the per-dependency `inherit_configuration` field introduced in [SIP 023](docs/content/sips/023-granular-capability-inheritance.md):
+The command produces entries in `spin.toml` matching the schema defined in [SIP 020](./020-component-dependencies.md) and the per-dependency `inherit_configuration` field introduced in [SIP 023](./023-fine-grained-capability-inheritance.md):
 
 ```toml
 # Package-level selector inheriting explicitly-chosen capabilities
@@ -357,7 +357,7 @@ allowed_outbound_hosts = ["https://authorization.example.com"]
 
 ## Capability Detection
 
-The command detects required capabilities by inspecting the dependency's component-level imports and matching them against the capability sets defined in [SIP 023](docs/content/sips/023-granular-capability-inheritance.md) using **semver-compatible** matching. This means a dependency importing `wasi:http/outgoing-handler@0.2.7` correctly matches the `allowed_outbound_hosts` capability set even though the set is defined with `@0.2.6`.
+The command detects required capabilities by inspecting the dependency's component-level imports and matching them against the capability sets defined in [SIP 023](./023-fine-grained-capability-inheritance.md) using **semver-compatible** matching. This means a dependency importing `wasi:http/outgoing-handler@0.2.7` correctly matches the `allowed_outbound_hosts` capability set even though the set is defined with `@0.2.6`.
 
 ### Middleware permissions
 
