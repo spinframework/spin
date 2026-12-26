@@ -459,14 +459,15 @@ impl LocalLoader {
 
         let path = self.app_root.join(glob_or_path);
         if path.exists() {
-            let dest = dest_root.join(glob_or_path);
             if path.is_dir() {
                 // "single/dir"
                 let pattern = path.join("**/*");
-                self.copy_glob(&pattern, &self.app_root, &dest, exclude_files)
+                // Paths are relative to the app root, so already include "single/dir"
+                self.copy_glob(&pattern, &self.app_root, dest_root, exclude_files)
                     .await?;
             } else {
                 // "single/file.txt"
+                let dest = dest_root.join(glob_or_path);
                 self.copy_single_file(&path, &dest, glob_or_path).await?;
             }
         } else if looks_like_glob_pattern(glob_or_path) {
@@ -1118,6 +1119,18 @@ mod test {
             err_ctx.contains(r#""/" is not a valid destination file name"#),
             "expected error to show destination file name but got {err_ctx}",
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn directory_pattern_is_mounted_at_same_path() -> anyhow::Result<()> {
+        let (wd, _locked) = load_test_case("file-patterns", "directory.toml").await?;
+        let mount_root = wd.path().join("assets");
+
+        assert!(mount_root.join("static/index.html").is_file());
+        assert!(mount_root.join("static/css/site.css").is_file());
+        assert!(!mount_root.join("static/secret.txt").exists());
+        assert!(!mount_root.join("static/static").exists());
         Ok(())
     }
 

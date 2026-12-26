@@ -1,0 +1,13 @@
+spin_manifest_version = 2
+
+[application]
+name = "file-patterns"
+
+[[trigger.http]]
+route = "/..."
+component = "assets"
+
+[component.assets]
+source = "dummy.wasm.txt"
+files = ["static"]
+exclude_files = ["static/secret.txt"]
