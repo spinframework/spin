@@ -23,7 +23,6 @@ enum UppificatorAction {
     Restart,
     Resume,
     Stop,
-    Wait,
 }
 
 impl Uppificator {
@@ -64,7 +63,6 @@ impl Uppificator {
                         continue;
                     }
                     UppificatorAction::Stop => break 'run,
-                    UppificatorAction::Wait => continue,
                 }
             }
 
@@ -79,9 +77,7 @@ impl Uppificator {
         child: &mut command_group::AsyncGroupChild,
     ) -> UppificatorAction {
         tokio::select! {
-            _ = child.wait() => {
-                UppificatorAction::Wait
-            },
+            never = reap(child) => match never {},
             _ = self.watched_changes.changed() => {
                 stop(child).await;
                 UppificatorAction::Restart
@@ -106,6 +102,16 @@ impl Uppificator {
     }
 }
 
+/// Reaps the child process if it exits of its own accord, e.g. because the
+/// application failed to load. This never completes: an exited `spin up` stays
+/// down until there is a change or a stop request. (Once the child has exited,
+/// `child.wait()` is always immediately ready, so selecting on it directly in
+/// the event loop would turn the loop into a busy loop.)
+async fn reap(child: &mut command_group::AsyncGroupChild) -> std::convert::Infallible {
+    _ = child.wait().await;
+    std::future::pending().await
+}
+
 #[cfg(unix)]
 async fn stop(child: &mut command_group::AsyncGroupChild) {
     if let Some(child_id) = child.id() {
@@ -126,4 +132,50 @@ async fn stop(child: &mut command_group::AsyncGroupChild) {
         tracing::warn!("Could not terminate child process: {e:#}");
     }
     _ = child.wait().await;
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn idles_after_spin_up_exits_until_something_changes() {
+        let (changes_tx, watched_changes) = tokio::sync::watch::channel(Uuid::new_v4());
+        let (_pause_tx, pause_feed) = tokio::sync::mpsc::channel(1);
+        let (_stop_tx, stopper) = tokio::sync::watch::channel(Uuid::new_v4());
+
+        let mut uppificator = Uppificator {
+            spin_bin: PathBuf::new(),
+            up_args: vec![],
+            manifest: PathBuf::new(),
+            profile: None,
+            clear_screen: false,
+            watched_changes,
+            pause_feed,
+            stopper,
+        };
+
+        // Any process that exits by itself will do as a stand-in for a failed `spin up`.
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdout(std::process::Stdio::null())
+            .group_spawn()
+            .unwrap();
+        child.wait().await.unwrap();
+
+        let idle = tokio::time::timeout(
+            Duration::from_millis(200),
+            uppificator.next_event(&mut child),
+        )
+        .await;
+        assert!(idle.is_err(), "should wait for a change, not return");
+
+        changes_tx.send(Uuid::new_v4()).unwrap();
+        let action =
+            tokio::time::timeout(Duration::from_secs(10), uppificator.next_event(&mut child))
+                .await
+                .expect("should react to a change after `spin up` has exited");
+        assert!(matches!(action, UppificatorAction::Restart));
+    }
 }
