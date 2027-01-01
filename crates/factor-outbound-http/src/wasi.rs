@@ -24,6 +24,7 @@ use hyper_util::{
     },
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
+use opentelemetry::{context::FutureExt as _, trace::TraceContextExt as _};
 use opentelemetry_semantic_conventions::attribute as otel_attribute;
 use spin_factor_outbound_networking::{
     ComponentTlsClientConfigs, TlsClientConfig,
@@ -37,7 +38,7 @@ use tokio::{
 };
 use tokio_rustls::client::TlsStream;
 use tower_service::Service;
-use tracing::{Instrument, Span, field::Empty, instrument};
+use tracing::{Instrument, Span, field::Empty};
 use wasmtime::component::HasData;
 use wasmtime_wasi_http::{
     Error as WasiHttpError, RequestOptions, WasiHttp, WasiHttpCtxView, WasiHttpHooks,
@@ -70,20 +71,6 @@ struct OutgoingRequestConfig {
 }
 
 impl WasiHttpHooks for InstanceHttpHooks {
-    #[instrument(
-        name = "spin_outbound_http.send_request",
-        skip_all,
-        fields(
-            otel.kind = "client",
-            {otel_attribute::URL_FULL} = Empty,
-            {otel_attribute::HTTP_REQUEST_METHOD} = %request.method(),
-            otel.name = %request.method(),
-            {otel_attribute::HTTP_RESPONSE_BODY_SIZE} = Empty,
-            {otel_attribute::HTTP_RESPONSE_STATUS_CODE} = Empty,
-            {otel_attribute::SERVER_ADDRESS} = Empty,
-            {otel_attribute::SERVER_PORT} = Empty,
-        )
-    )]
     #[allow(clippy::type_complexity)]
     fn send_request(
         &mut self,
@@ -101,7 +88,39 @@ impl WasiHttpHooks for InstanceHttpHooks {
                 >,
             > + Send,
     > {
-        self.otel.reparent_tracing_span();
+        let span = tracing::info_span!(
+            "spin_outbound_http.send_request",
+            otel.kind = "client",
+            {otel_attribute::URL_FULL} = Empty,
+            {otel_attribute::HTTP_REQUEST_METHOD} = %request.method(),
+            otel.name = %request.method(),
+            {otel_attribute::HTTP_RESPONSE_BODY_SIZE} = Empty,
+            {otel_attribute::HTTP_RESPONSE_STATUS_CODE} = Empty,
+            {otel_attribute::SERVER_ADDRESS} = Empty,
+            {otel_attribute::SERVER_PORT} = Empty,
+        );
+        // Capture the active task group's context now; the send future may be
+        // polled after the shared worker has switched to another request.
+        let parent = self
+            .request_traces
+            .as_ref()
+            .and_then(|traces| traces.current());
+        if let Some(context) = &parent {
+            span.set_parent(context.clone());
+        }
+        let _entered = span.enter();
+        if !span.is_disabled() {
+            self.otel.reparent_tracing_span();
+        }
+        let trace_context = parent.map(|parent| {
+            let client = span.context();
+            // The client span may be filtered out by SPIN_OTEL_TRACING_LEVEL.
+            if client.span().span_context().is_valid() {
+                client
+            } else {
+                parent
+            }
+        });
 
         // If the caller (i.e. the guest) has trouble consuming the response
         // (e.g. encountering a network error while forwarding it on to some
@@ -114,6 +133,7 @@ impl WasiHttpHooks for InstanceHttpHooks {
         _ = fut;
 
         let request_sender = RequestSender {
+            trace_context,
             allowed_hosts: self.allowed_hosts.clone(),
             component_tls_configs: self.component_tls_configs.clone(),
             request_interceptor: self.request_interceptor.clone(),
@@ -327,6 +347,7 @@ impl OutboundHttpFactor {
 type OutgoingRequest = http::Request<HyperOutgoingBody>;
 
 struct RequestSender {
+    trace_context: Option<opentelemetry::Context>,
     allowed_hosts: OutboundAllowedHosts,
     blocked_networks: BlockedNetworks,
     component_tls_configs: ComponentTlsClientConfigs,
@@ -345,20 +366,27 @@ impl RequestSender {
     ) -> Result<IncomingResponse, WasiHttpError> {
         self.prepare_request(&mut request, &mut config).await?;
 
-        // If the current span has opentelemetry trace context, inject it into the request
-        spin_telemetry::inject_trace_context(&mut request);
+        if let Some(context) = &self.trace_context {
+            spin_telemetry::inject_trace_context_from(&mut request, context);
+        } else {
+            spin_telemetry::inject_trace_context(&mut request);
+        }
 
         // Run any configured request interceptor
         let mut override_connect_addr = None;
         if let Some(interceptor) = &self.request_interceptor {
             let intercept_request = std::mem::take(&mut request).into();
-            match interceptor
-                .intercept(intercept_request)
-                .await
-                .map_err(|e| match e.downcast() {
-                    Ok(e) => WasiHttpError::from(e),
-                    Err(_) => WasiHttpError::InternalError(None),
-                })? {
+            // Service chaining dispatches directly to the next component, so
+            // there is no HTTP server to extract the injected headers.
+            let intercept = interceptor.intercept(intercept_request);
+            let outcome = match &self.trace_context {
+                Some(context) => intercept.with_context(context.clone()).await,
+                None => intercept.await,
+            };
+            match outcome.map_err(|e| match e.downcast() {
+                Ok(e) => WasiHttpError::from(e),
+                Err(_) => WasiHttpError::InternalError(None),
+            })? {
                 InterceptOutcome::Continue(mut req) => {
                     override_connect_addr = req.override_connect_addr.take();
                     request = req.into_hyper_request();
@@ -928,5 +956,184 @@ mod tests {
             matches!(result, Err(ErrorCode::ConnectionTimeout)),
             "expected ConnectionTimeout"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_request_propagates_request_trace_context_across_worker_switch() {
+        run_trace_propagation_test(true).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn send_request_propagates_parent_trace_context_when_client_span_filtered() {
+        run_trace_propagation_test(false).await;
+    }
+
+    async fn run_trace_propagation_test(client_span_enabled: bool) {
+        use std::sync::{Mutex, Once};
+
+        use http::Response;
+        use http_body_util::Empty;
+        use opentelemetry::trace::{
+            SpanContext, SpanId, TraceFlags, TraceId, TraceState, TracerProvider as _,
+        };
+        use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider};
+        use spin_factor_outbound_networking::OutboundNetworkingFactor;
+        use spin_factor_variables::VariablesFactor;
+        use spin_factors::RuntimeFactors;
+        use spin_factors_test::{TestEnvironment, toml};
+        use spin_world::async_trait;
+        use tracing_subscriber::{Layer as _, filter::filter_fn, layer::SubscriberExt as _};
+
+        use crate::intercept::InterceptRequest;
+
+        #[derive(RuntimeFactors)]
+        struct TestFactors {
+            variables: VariablesFactor,
+            networking: OutboundNetworkingFactor,
+            http: OutboundHttpFactor,
+        }
+
+        static PROPAGATOR: Once = Once::new();
+        PROPAGATOR.call_once(|| {
+            opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+        });
+
+        #[derive(Default)]
+        struct Captured {
+            traceparent: Option<String>,
+            tracestate: Option<String>,
+            interceptor_trace_id: Option<TraceId>,
+        }
+
+        struct CaptureInterceptor {
+            captured: Arc<Mutex<Captured>>,
+        }
+
+        #[async_trait]
+        impl OutboundHttpInterceptor for CaptureInterceptor {
+            async fn intercept(
+                &self,
+                request: InterceptRequest,
+            ) -> wasmtime_wasi_http::p2::HttpResult<InterceptOutcome> {
+                let mut out = self.captured.lock().unwrap();
+                out.traceparent = request
+                    .headers()
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                out.tracestate = request
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let current_ctx = opentelemetry::Context::current();
+                out.interceptor_trace_id = Some(current_ctx.span().span_context().trace_id());
+                let resp = Response::builder()
+                    .status(200)
+                    .body(
+                        Empty::<Bytes>::new()
+                            .map_err(|never: std::convert::Infallible| match never {})
+                            .boxed_unsync(),
+                    )
+                    .unwrap();
+                Ok(InterceptOutcome::Complete(resp))
+            }
+        }
+
+        let provider = SdkTracerProvider::builder().build();
+        let otel_layer = tracing_opentelemetry::layer()
+            .with_tracer(provider.tracer("test"))
+            .with_filter(filter_fn(move |meta| {
+                client_span_enabled || meta.name() != "spin_outbound_http.send_request"
+            }));
+        let subscriber = tracing_subscriber::registry().with(otel_layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let trace_id_1 = TraceId::from_hex("11111111111111111111111111111111").unwrap();
+        let parent_span_id_1 = SpanId::from_hex("2222222222222222").unwrap();
+        let req1_context =
+            opentelemetry::Context::new().with_remote_span_context(SpanContext::new(
+                trace_id_1,
+                parent_span_id_1,
+                TraceFlags::SAMPLED,
+                true,
+                TraceState::from_key_value([("test", "example")]).unwrap(),
+            ));
+        let req2_context =
+            opentelemetry::Context::new().with_remote_span_context(SpanContext::new(
+                TraceId::from_hex("33333333333333333333333333333333").unwrap(),
+                SpanId::from_hex("4444444444444444").unwrap(),
+                TraceFlags::SAMPLED,
+                true,
+                TraceState::default(),
+            ));
+
+        let factors = TestFactors {
+            variables: VariablesFactor::default(),
+            networking: OutboundNetworkingFactor::new(),
+            http: OutboundHttpFactor::default(),
+        };
+        let env = TestEnvironment::new(factors).extend_manifest(toml! {
+            [component.test-component]
+            source = "does-not-exist.wasm"
+            allowed_outbound_hosts = ["http://*"]
+        });
+        let mut state = env.build_instance_state().await.unwrap();
+
+        let captured = Arc::new(Mutex::new(Captured::default()));
+        state
+            .http
+            .set_request_interceptor(CaptureInterceptor {
+                captured: Arc::clone(&captured),
+            })
+            .unwrap();
+        let traces = state.http.enable_request_tracing();
+        traces.set_test_active_context(Some(req1_context));
+
+        // Start send_request while Request 1 is active on the shared worker (with no ambient span).
+        let view = OutboundHttpFactor::get_wasi_http_impl(&mut state).unwrap();
+        let req = http::Request::get("http://example.com/target")
+            .body(
+                Empty::<Bytes>::new()
+                    .map_err(|never: std::convert::Infallible| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap();
+        let send_fut = view
+            .hooks
+            .send_request(req, None, Box::new(async { Ok(()) }));
+
+        // Simulate the shared worker switching to Request 2 before Request 1's send future is polled.
+        traces.set_test_active_context(Some(req2_context));
+
+        let (_resp, cleanup) = Box::into_pin(send_fut)
+            .await
+            .expect("intercepted request should succeed");
+        Box::into_pin(cleanup)
+            .await
+            .expect("cleanup future should succeed");
+
+        let captured = captured.lock().unwrap();
+        let traceparent = captured
+            .traceparent
+            .as_deref()
+            .expect("traceparent header should be injected");
+        assert!(
+            traceparent.starts_with("00-11111111111111111111111111111111-"),
+            "expected traceparent for request 1 trace ID, got {traceparent}"
+        );
+        if client_span_enabled {
+            assert_ne!(
+                traceparent, "00-11111111111111111111111111111111-2222222222222222-01",
+                "expected child client span ID when client span is enabled"
+            );
+        } else {
+            assert_eq!(
+                traceparent, "00-11111111111111111111111111111111-2222222222222222-01",
+                "expected fallback to handler parent span when client span is filtered"
+            );
+        }
+        assert_eq!(captured.tracestate.as_deref(), Some("test=example"));
+        assert_eq!(captured.interceptor_trace_id, Some(trace_id_1));
     }
 }

@@ -29,7 +29,7 @@ impl<F: RuntimeFactors> Wasip3HttpExecutor<'_, F> {
         Ok(self
             .0
             .handle(
-                (),
+                tracing::Span::current(),
                 req.map(|body| body.map_err(WasiHttpError::from).boxed_unsync()),
             )
             .await?)

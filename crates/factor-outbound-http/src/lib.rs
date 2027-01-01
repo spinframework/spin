@@ -1,4 +1,5 @@
 pub mod intercept;
+mod request_traces;
 pub mod runtime_config;
 mod spin;
 mod wasi;
@@ -27,6 +28,7 @@ use spin_factors::{
 };
 use wasmtime_wasi_http::WasiHttpCtx;
 
+pub use request_traces::RequestTraces;
 pub use wasmtime_wasi_http::p2::{
     HttpResult, bindings::http::types::ErrorCode, body::HyperOutgoingBody,
     types::HostFutureIncomingResponse,
@@ -92,6 +94,7 @@ impl Factor for OutboundHttpFactor {
                 connection_pooling_enabled: app_state.connection_pooling_enabled,
                 semaphore: app_state.semaphore.clone(),
                 otel,
+                request_traces: None,
             },
         })
     }
@@ -125,11 +128,17 @@ struct InstanceHttpHooks {
     semaphore: ConnectionSemaphore,
     /// Manages access to the OtelFactor state.
     otel: OtelFactorState,
+    request_traces: Option<RequestTraces>,
     /// Enables TCP_NODELAY.
     tcp_nodelay: bool,
 }
 
 impl InstanceState {
+    /// Track the handler context for outbound HTTP calls in a shared P3 worker.
+    pub fn enable_request_tracing(&mut self) -> RequestTraces {
+        self.hooks.request_traces.get_or_insert_default().clone()
+    }
+
     /// Sets the [`SelfRequestOrigin`] for this instance.
     ///
     /// This is used to handle outbound requests to relative URLs. If unset,

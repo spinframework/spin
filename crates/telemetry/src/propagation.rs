@@ -6,10 +6,17 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// Injects the current W3C TraceContext into the provided request.
 pub fn inject_trace_context<'a>(req: impl Into<HeaderInjector<'a>>) {
+    inject_trace_context_from(req, &tracing::Span::current().context());
+}
+
+/// Injects a W3C TraceContext captured before handing a request to another task.
+pub fn inject_trace_context_from<'a>(
+    req: impl Into<HeaderInjector<'a>>,
+    context: &opentelemetry::Context,
+) {
     let mut injector = req.into();
     global::get_text_map_propagator(|propagator| {
-        let context = tracing::Span::current().context();
-        propagator.inject_context(&context, &mut injector);
+        propagator.inject_context(context, &mut injector);
     });
 }
 
@@ -106,5 +113,46 @@ impl<'a, T> From<&'a http0::Request<T>> for HeaderExtractor<'a> {
 impl<'a, T> From<&'a http1::Request<T>> for HeaderExtractor<'a> {
     fn from(req: &'a http1::Request<T>) -> Self {
         Self::Http1(req.headers())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry::trace::{
+        SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+    };
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+
+    #[test]
+    fn inject_trace_context_from_preserves_captured_context_when_detached() {
+        global::set_text_map_propagator(TraceContextPropagator::new());
+
+        let span_context = SpanContext::new(
+            TraceId::from_hex("11111111111111111111111111111111").unwrap(),
+            SpanId::from_hex("2222222222222222").unwrap(),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::from_key_value([("test", "example")]).unwrap(),
+        );
+        let captured = opentelemetry::Context::new().with_remote_span_context(span_context);
+
+        let mut req = http1::Request::get("http://example.com/target")
+            .body(())
+            .unwrap();
+        inject_trace_context_from(&mut req, &captured);
+
+        assert_eq!(
+            req.headers()
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok()),
+            Some("00-11111111111111111111111111111111-2222222222222222-01")
+        );
+        assert_eq!(
+            req.headers()
+                .get("tracestate")
+                .and_then(|v| v.to_str().ok()),
+            Some("test=example")
+        );
     }
 }
