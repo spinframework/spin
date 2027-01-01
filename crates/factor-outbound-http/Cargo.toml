@@ -14,6 +14,7 @@ http-body = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2"] }
+opentelemetry = { workspace = true }
 pin-project-lite = { workspace = true }
 reqwest = { workspace = true, features = ["gzip"] }
 rustls = { workspace = true }
@@ -32,11 +33,12 @@ tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 url = { workspace = true }
 opentelemetry-semantic-conventions = { workspace = true }
-wasmtime = { workspace = true }
+wasmtime = { workspace = true, features = ["task-group-hook"] }
 wasmtime-wasi = { workspace = true }
 wasmtime-wasi-http = { workspace = true }
 
 [dev-dependencies]
+opentelemetry_sdk = { workspace = true }
 spin-common = { path = "../common" }
 spin-factor-variables = { path = "../factor-variables" }
 spin-factors-test = { path = "../factors-test" }

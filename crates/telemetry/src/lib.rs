@@ -21,7 +21,7 @@ pub mod testing;
 
 pub use metrics::HistogramBuckets;
 pub use propagation::extract_trace_context;
-pub use propagation::inject_trace_context;
+pub use propagation::{inject_trace_context, inject_trace_context_from};
 
 /// Initializes telemetry for Spin using the [tracing] library.
 ///

@@ -26,7 +26,7 @@ use hyper_util::{
 use pin_project_lite::pin_project;
 use rand::RngExt;
 use spin_app::{APP_DESCRIPTION_KEY, APP_NAME_KEY};
-use spin_factor_outbound_http::{OutboundHttpFactor, SelfRequestOrigin};
+use spin_factor_outbound_http::{OutboundHttpFactor, RequestTraces, SelfRequestOrigin};
 use spin_factors::RuntimeFactors;
 use spin_factors_executor::InstanceState;
 use spin_http::{
@@ -772,6 +772,7 @@ impl WorkerExpiration for HttpWorkerExpiration {
 }
 
 pub(crate) struct HttpWorkerState<F: RuntimeFactors> {
+    request_traces: Option<RequestTraces>,
     request_timeout: Duration,
     max_instance_reuse_count: usize,
     max_instance_concurrent_reuse_count: usize,
@@ -780,7 +781,7 @@ pub(crate) struct HttpWorkerState<F: RuntimeFactors> {
 
 impl<F: RuntimeFactors> WorkerState for HttpWorkerState<F> {
     type StoreData = InstanceState<F::InstanceState, ()>;
-    type RequestData = ();
+    type RequestData = tracing::Span;
 
     fn should_accept_request(&self, concurrent_count: usize, total_count: usize) -> ShouldAccept {
         if total_count >= self.max_instance_reuse_count {
@@ -795,9 +796,12 @@ impl<F: RuntimeFactors> WorkerState for HttpWorkerState<F> {
     fn on_request_start(
         &self,
         _: StoreContextMut<'_, Self::StoreData>,
-        _: Self::RequestData,
-        _: TaskGroupId,
+        span: Self::RequestData,
+        group: TaskGroupId,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>> {
+        if let Some(traces) = &self.request_traces {
+            traces.start(group, &span);
+        }
         Box::pin(tokio::time::sleep(self.request_timeout))
     }
 
@@ -841,16 +845,24 @@ impl<F: RuntimeFactors> HandlerState for HttpHandlerState<F> {
             .expect("server should have been set")
             .upgrade()
             .ok_or_else(|| wasmtime::format_err!("HTTP server is no longer available"))?;
-        let (instance, mut store) = server
+        let mut builder = server
             .trigger_instance_builder(&self.component_id, self.self_scheme.get())
-            .to_wasmtime_result()?
-            .instantiate(())
-            .await
             .to_wasmtime_result()?;
+        let request_traces = if spin_telemetry::env::otel_tracing_enabled() {
+            builder
+                .factor_builder::<OutboundHttpFactor>()
+                .map(|http| http.enable_request_tracing())
+        } else {
+            None
+        };
+        let (instance, mut store) = builder.instantiate(()).await.to_wasmtime_result()?;
         set_request_deadline(&mut store, self.reuse_config.request_deadline);
 
         let mut store = store.into_inner();
 
+        if let Some(traces) = &request_traces {
+            store.task_group_hook(traces.clone());
+        }
         let proxy = Proxy::P3(Service::new(&mut store, &instance).unwrap());
 
         let request_timeout = self
@@ -874,6 +886,7 @@ impl<F: RuntimeFactors> HandlerState for HttpHandlerState<F> {
                 sleep: tokio::time::sleep(Duration::MAX),
             },
             state: HttpWorkerState {
+                request_traces,
                 request_timeout,
                 max_instance_reuse_count: rand::rng()
                     .random_range(self.reuse_config.max_instance_reuse_count),
