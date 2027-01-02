@@ -1,5 +1,6 @@
 use anyhow::Result;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+use wasmtime::UpdateDeadline;
 
 use crate::{State, WasmtimeEngine, limits::StoreLimitsAsync};
 
@@ -14,7 +15,6 @@ use crate::EngineBuilder;
 /// A `Store` can be built with a [`StoreBuilder`].
 pub struct Store<T: 'static> {
     inner: wasmtime::Store<T>,
-    epoch_tick_interval: Duration,
 }
 
 impl<T: 'static> Store<T> {
@@ -22,21 +22,27 @@ impl<T: 'static> Store<T> {
     ///
     /// This is a rough deadline; an instance will trap some time after this
     /// deadline, determined by [`EngineBuilder::epoch_tick_interval`] and
-    /// details of the system's thread scheduler.
+    /// details of the system's thread scheduler. Until the deadline is reached,
+    /// the store continues yielding cooperatively via [`tokio::task::yield_now`]
+    /// on each epoch tick.
     ///
     /// See [`wasmtime::Store::set_epoch_deadline`](https://docs.rs/wasmtime/latest/wasmtime/struct.Store.html#method.set_epoch_deadline).
     pub fn set_deadline(&mut self, deadline: Instant) {
         let now = Instant::now();
-        let duration = deadline - now;
-        let ticks = if duration.is_zero() {
+        let ticks = if deadline <= now {
             tracing::warn!("Execution deadline set in past: {deadline:?} < {now:?}");
             0
         } else {
-            let ticks = duration.as_micros() / self.epoch_tick_interval.as_micros();
-            let ticks = ticks.min(u64::MAX as u128) as u64;
-            ticks + 1 // Add one to allow for current partially-completed tick
+            1
         };
         self.inner.set_epoch_deadline(ticks);
+        self.inner.epoch_deadline_callback(move |_| {
+            if Instant::now() >= deadline {
+                Ok(UpdateDeadline::Interrupt)
+            } else {
+                Ok(yield_now_deadline())
+            }
+        });
     }
 
     /// Provides access to the inner [`wasmtime::Store`]'s data.
@@ -86,16 +92,14 @@ impl<T: 'static> wasmtime::AsContextMut for Store<T> {
 /// A new [`StoreBuilder`] can be obtained with [`crate::Engine::store_builder`].
 pub struct StoreBuilder {
     engine: WasmtimeEngine,
-    epoch_tick_interval: Duration,
     store_limits: StoreLimitsAsync,
 }
 
 impl StoreBuilder {
     // Called by Engine::store_builder.
-    pub(crate) fn new(engine: WasmtimeEngine, epoch_tick_interval: Duration) -> Self {
+    pub(crate) fn new(engine: WasmtimeEngine) -> Self {
         Self {
             engine,
-            epoch_tick_interval,
             store_limits: StoreLimitsAsync::default(),
         }
     }
@@ -118,17 +122,18 @@ impl StoreBuilder {
         let mut inner = wasmtime::Store::new(&self.engine, data);
         inner.limiter_async(|data| &mut data.as_state().store_limits);
 
-        // With epoch interruption enabled, there must be _some_ deadline set
-        // or execution will trap immediately. Since this is a delta, we need
-        // to avoid overflow so we'll use 2^63 which is still "practically
-        // forever" for any plausible tick interval.
-        inner.set_epoch_deadline(u64::MAX / 2);
+        // Yield cooperatively via `tokio::task::yield_now` on each epoch tick
+        // so CPU-bound guests defer past Tokio's LIFO slot instead of starving
+        // other tasks on the worker thread.
+        inner.set_epoch_deadline(1);
+        inner.epoch_deadline_callback(|_| Ok(yield_now_deadline()));
 
-        Ok(Store {
-            inner,
-            epoch_tick_interval: self.epoch_tick_interval,
-        })
+        Ok(Store { inner })
     }
+}
+
+fn yield_now_deadline() -> UpdateDeadline {
+    UpdateDeadline::YieldCustom(1, Box::pin(tokio::task::yield_now()))
 }
 
 /// For consumers that need to use a type other than [`State`] as the [`Store`]

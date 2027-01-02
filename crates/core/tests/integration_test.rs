@@ -1,5 +1,6 @@
 use std::{
     path::PathBuf,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -76,6 +77,121 @@ async fn test_panic() {
     let err = run_test(["panic"], |_| {}, |_| {}).await.unwrap_err();
     let trap = err.downcast::<Trap>().expect("trap");
     assert_eq!(trap, Trap::UnreachableCodeReached);
+}
+
+const BUSY_LOOP_COMPONENT: &str = r#"
+    (component
+        (core module $m
+            (func (export "busy")
+                (loop (br 0))
+            )
+        )
+        (core instance $i (instantiate $m))
+        (func (export "busy") (canon lift (core func $i "busy")))
+    )
+"#;
+
+async fn instantiate_busy_loop(
+    engine: &Engine<State>,
+    update_store: impl FnOnce(&mut Store<State>),
+) -> (
+    Store<State>,
+    spin_core::wasmtime::component::TypedFunc<(), ()>,
+) {
+    let component = Component::new(engine.as_ref(), BUSY_LOOP_COMPONENT).unwrap();
+    let instance_pre = engine.instantiate_pre(&component).unwrap();
+    let mut store = engine.store_builder().build(State::default()).unwrap();
+    update_store(&mut store);
+    let instance = instance_pre.instantiate_async(&mut store).await.unwrap();
+    let func = instance
+        .get_typed_func::<(), ()>(&mut store, "busy")
+        .unwrap();
+    (store, func)
+}
+
+fn assert_busy_loop_yields_on_single_epoch_tick(update_store: impl FnOnce(&mut Store<State>)) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .unwrap();
+
+    let mut builder = Engine::builder(&Config::default()).unwrap();
+    builder.epoch_ticker_thread(false);
+    let engine = builder.build();
+    let (mut store, func) = rt.block_on(instantiate_busy_loop(&engine, update_store));
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let guest = rt.spawn(async move {
+        started_tx.send(()).unwrap();
+        func.call_async(&mut store, ()).await
+    });
+    started_rx.recv().unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    rt.spawn(async move {
+        done_tx.send(()).unwrap();
+    });
+
+    // A single epoch increment must yield past Tokio's LIFO slot so queued
+    // tasks on the same worker thread can run immediately.
+    engine.as_ref().increment_epoch();
+
+    if done_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+        rt.shutdown_background();
+        panic!("queued task did not run after a single epoch tick");
+    }
+    assert!(!guest.is_finished());
+
+    guest.abort();
+    while !guest.is_finished() {
+        engine.as_ref().increment_epoch();
+        std::thread::yield_now();
+    }
+    let err = rt.block_on(guest).unwrap_err();
+    assert!(err.is_cancelled());
+}
+
+#[test]
+fn test_cpu_busy_guest_yields_on_single_epoch_tick() {
+    assert_busy_loop_yields_on_single_epoch_tick(|_| {});
+}
+
+#[test]
+fn test_set_deadline_cpu_busy_guest_yields_before_deadline() {
+    assert_busy_loop_yields_on_single_epoch_tick(|store| {
+        store.set_deadline(Instant::now() + Duration::from_secs(10));
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_deadline_interrupts_cpu_busy_guest() {
+    let engine = Engine::builder(&Config::default()).unwrap().build();
+    let (mut store, func) = instantiate_busy_loop(&engine, |store| {
+        store.set_deadline(Instant::now() + Duration::from_millis(50));
+    })
+    .await;
+
+    let err = func.call_async(&mut store, ()).await.unwrap_err();
+    let trap = err.downcast::<Trap>().expect("trap");
+    assert_eq!(trap, Trap::Interrupt);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_set_deadline_in_past_interrupts_immediately() {
+    let mut builder = Engine::builder(&Config::default()).unwrap();
+    builder.epoch_ticker_thread(false);
+    let engine = builder.build();
+    let past = Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap_or_else(Instant::now);
+    let (mut store, func) = instantiate_busy_loop(&engine, |store| {
+        store.set_deadline(past);
+    })
+    .await;
+
+    let err = func.call_async(&mut store, ()).await.unwrap_err();
+    let trap = err.downcast::<Trap>().expect("trap");
+    assert_eq!(trap, Trap::Interrupt);
 }
 
 #[derive(RuntimeFactors)]

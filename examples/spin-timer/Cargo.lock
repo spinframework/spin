@@ -5027,6 +5027,7 @@ version = "4.5.0-pre0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "tokio",
  "tracing",
  "wasmtime",
 ]
