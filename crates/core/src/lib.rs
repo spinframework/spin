@@ -298,10 +298,10 @@ impl<T: 'static> EngineBuilder<T> {
         &mut self.linker
     }
 
-    /// Sets the epoch tick internal for the built [`Engine`].
+    /// Sets the epoch tick interval for the built [`Engine`].
     ///
-    /// This is used by [`Store::set_deadline`] to calculate the number of
-    /// "ticks" for epoch interruption, and by the default epoch ticker thread.
+    /// This is used by the default epoch ticker thread, which determines the
+    /// granularity of epoch-based cooperative yielding and [`Store::set_deadline`].
     /// The default is [`DEFAULT_EPOCH_TICK_INTERVAL`].
     ///
     /// See [`EngineBuilder::epoch_ticker_thread`] and
@@ -314,8 +314,9 @@ impl<T: 'static> EngineBuilder<T> {
     /// [`Engine`] is built.
     ///
     /// Enabled by default; if disabled, the user must arrange to call
-    /// `engine.as_ref().increment_epoch()` every `epoch_tick_interval` or
-    /// interrupt-based features like `Store::set_deadline` will not work.
+    /// `engine.as_ref().increment_epoch()` periodically or interrupt-based
+    /// features like cooperative async yielding and `Store::set_deadline` will
+    /// not work.
     pub fn epoch_ticker_thread(&mut self, enable: bool) {
         self.epoch_ticker_thread = enable;
     }
@@ -343,7 +344,6 @@ impl<T: 'static> EngineBuilder<T> {
         Engine {
             inner: self.engine,
             linker: self.linker,
-            epoch_tick_interval: self.epoch_tick_interval,
         }
     }
 }
@@ -353,7 +353,6 @@ impl<T: 'static> EngineBuilder<T> {
 pub struct Engine<T: 'static> {
     inner: wasmtime::Engine,
     linker: Linker<T>,
-    epoch_tick_interval: Duration,
 }
 
 impl<T: 'static> Engine<T> {
@@ -364,7 +363,7 @@ impl<T: 'static> Engine<T> {
 
     /// Creates a new [`StoreBuilder`].
     pub fn store_builder(&self) -> StoreBuilder {
-        StoreBuilder::new(self.inner.clone(), self.epoch_tick_interval)
+        StoreBuilder::new(self.inner.clone())
     }
 
     /// Creates a new [`InstancePre`] for the given [`Component`].
